@@ -9,6 +9,9 @@ public sealed class PlugboardEventsOptions
     /// <summary>A node without a heartbeat for this long is taken for dead and its deliveries are freed.</summary>
     public TimeSpan NodeTimeout { get; set; } = TimeSpan.FromMinutes(1);
 
+    /// <summary>A delivery this node reserved this long ago and no longer holds in memory is queued again.</summary>
+    public TimeSpan StaleDeliveryTimeout { get; set; } = TimeSpan.FromHours(1);
+
     /// <summary>How many deliveries this host runs at the same time.</summary>
     public int Concurrency { get; set; } = 8;
 

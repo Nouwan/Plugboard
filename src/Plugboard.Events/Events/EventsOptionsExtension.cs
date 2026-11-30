@@ -12,14 +12,15 @@ namespace Plugboard.Events;
 internal static class EventsOptionsBuilderExtensions
 {
     /// <summary>
-    /// Hands the events the context saves to <paramref name="interceptor"/> and, unless the context owns the event
-    /// tables, keeps them out of its migrations.
+    /// Hands the events the context saves to the interceptors and, unless the context owns the event tables, keeps
+    /// them out of its migrations.
     /// </summary>
-    public static TBuilder UsePlugboardEvents<TBuilder>(this TBuilder builder, EventContextInterceptor interceptor, bool owner)
+    public static TBuilder UsePlugboardEvents<TBuilder>(this TBuilder builder, PublishingContextInterceptor saves,
+        PublishingTransactionInterceptor transactions, bool owner)
         where TBuilder : DbContextOptionsBuilder
     {
         ((IDbContextOptionsBuilderInfrastructure)builder).AddOrUpdateExtension(new EventsOptionsExtension(owner));
-        builder.AddInterceptors(interceptor);
+        builder.AddInterceptors(saves, transactions);
         return builder;
     }
 }
@@ -37,6 +38,8 @@ internal sealed class EventsOptionsExtension(bool owner) : IDbContextOptionsExte
     /// <inheritdoc/>
     public void ApplyServices(IServiceCollection services)
     {
+        services.AddScoped<IResettableService, OutboxReset>();
+
         if (!Owner)
         {
             services.AddScoped<IConventionSetPlugin, ExcludeEventTablesFromMigrations>();

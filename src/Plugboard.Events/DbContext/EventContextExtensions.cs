@@ -11,5 +11,5 @@ public static class EventContextExtensions
     /// </summary>
     public static void Publish<TContext, TEvent>(this TContext context, TEvent integrationEvent)
         where TContext : DbContext, IPublishingContext =>
-        context.Events.Add(EventEnvelope.Create(integrationEvent));
+        context.Outbox.Publish(integrationEvent);
 }

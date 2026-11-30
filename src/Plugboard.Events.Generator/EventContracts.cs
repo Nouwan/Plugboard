@@ -8,7 +8,7 @@ internal static class EventContracts
 {
     public const string EventAttributeName = "Plugboard.Events.EventAttribute";
     public const string SubscribeAttributeName = "Plugboard.Events.SubscribeAttribute";
-    public const string EventContextInterfaceName = "Plugboard.Events.IEventContext";
+    public const string EventContextInterfaceName = "Plugboard.Events.IPublishingContext";
     public const string BuilderTypeName = "Plugboard.Events.SubscriptionBuilder";
     public const string SubscribeMethodName = "Subscribe";
     private const string SubscriptionContextName = "Plugboard.Events.SubscriptionContext";
@@ -29,7 +29,7 @@ internal static class EventContracts
     public static bool IsValidEvent(INamedTypeSymbol type) =>
         GetEventName(type) is not null && IsValidType(type);
 
-    /// <summary>A context to register: a concrete, non-generic class implementing <c>IEventContext</c>.</summary>
+    /// <summary>A context to register: a concrete, non-generic class implementing <c>IPublishingContext</c>.</summary>
     public static bool IsEventContext(INamedTypeSymbol type) =>
         type is { TypeKind: TypeKind.Class, IsAbstract: false, IsGenericType: false }
         && type.AllInterfaces.Any(static i => i.ToDisplayString() == EventContextInterfaceName);

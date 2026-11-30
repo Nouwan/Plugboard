@@ -41,6 +41,7 @@ internal sealed class DeliveryHistoryConfiguration : IEntityTypeConfiguration<De
         builder.HasKey(history => history.Id);
         builder.Property(history => history.Id).ValueGeneratedNever();
         builder.Property(history => history.Subscription).HasMaxLength(200);
+        builder.Property(history => history.Attempts);
         builder.HasOne(history => history.Event).WithMany().HasForeignKey(x => x.EventId).OnDelete(DeleteBehavior.Restrict);
         builder.HasIndex(history => history.FinishedAt);
     }

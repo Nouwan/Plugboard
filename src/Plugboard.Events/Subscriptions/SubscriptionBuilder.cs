@@ -41,7 +41,7 @@ public sealed class SubscriptionBuilder
     [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "The call is rewritten by the generator and needs the instance.")]
     public Subscription Subscribe(string name, Delegate subscriber) => throw NotIntercepted(name);
 
-    internal Subscription[] Build()
+    internal IReadOnlyList<Subscription> Build()
     {
         IEnumerable<string> duplicates = _handlers
             .GroupBy(h => h.Name, StringComparer.Ordinal)

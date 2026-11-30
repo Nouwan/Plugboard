@@ -1,4 +1,3 @@
-using System.Threading.Channels;
 using Microsoft.Data.Sqlite;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
@@ -6,73 +5,66 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
+using NUnit.Framework;
 
 namespace Plugboard.Events.Tests;
 
-/// <summary>One shared in-memory SQLite database per test, with every context wired the way a host wires it; the context factory the background services get.</summary>
-internal sealed class SqliteFixture : IDisposable, IDbContextFactory<ShopContext>
+internal sealed class SqliteFixture : IDisposable
 {
-    private readonly SqliteConnection _connection = new("DataSource=:memory:");
-    private readonly EventContextInterceptor _interceptor;
+    private readonly string _database = $"Data Source={Guid.NewGuid():N};Mode=Memory;Cache=Shared;Pooling=False";
+    private readonly SqliteConnection _connection;
+    private readonly ServiceProvider _services;
 
-    public SqliteFixture(Action<SubscriptionBuilder>? subscribe = null, int channelCapacity = 100, TimeProvider? time = null)
+    public SqliteFixture(Action<SubscriptionBuilder>? subscribe = null, Action<PlugboardEventsOptions>? configure = null, TimeProvider? time = null)
     {
-        Time = time ?? TimeProvider.System;
-        Channel = System.Threading.Channels.Channel.CreateBounded<DeliveryQueueItem>(channelCapacity);
+        _connection = new SqliteConnection(_database);
         _connection.Open();
-        var builder = new SubscriptionBuilder();
-        subscribe?.Invoke(builder);
-        Subscriptions = builder.Build();
-        _interceptor = new EventContextInterceptor(Channel, Subscriptions, Time);
+        TimeProvider clock = time ?? TimeProvider.System;
 
-        using ShopContext context = CreateDbContext();
+        _services = new ServiceCollection()
+            .AddLogging()
+            .AddSingleton(clock)
+            .AddDbContextFactory<ShopContext>(o => o.UseSqlite(_database).AddInterceptors(Outage, AfterRead))
+            .AddDbContextFactory<BillingPublishingContext>(o => o.UseSqlite(_database))
+            .AddPlugboardEvents<ShopContext>(configure)
+            .AddEventContext<ShopContext>()
+            .AddEventContext<BillingPublishingContext>()
+            .AddSubscriptions(subscribe ?? (static _ => { }))
+            .BuildServiceProvider();
+
+        using ShopContext context = CreateContext();
         context.Database.EnsureCreated();
 
-        // A second module's context sharing the database: it maps the event tables without migrating them, so
-        // creating its tables must only add its own.
         using BillingPublishingContext billingPublishing = CreateBillingContext();
         billingPublishing.GetService<IRelationalDatabaseCreator>().CreateTables();
     }
 
-    public Channel<DeliveryQueueItem> Channel { get; }
-
-    public Subscription[] Subscriptions { get; }
-
-    public TimeProvider Time { get; }
-
-    /// <summary>A context as the request scope would get it.</summary>
-    public ShopContext CreateScopedContext() => new(ContextOptions().Options);
-
-    /// <summary>Runs once, right after the next read of the delivery queue: to change rows under the sweeper's feet.</summary>
     public AfterReadHook AfterRead { get; } = new();
 
-    /// <summary>Makes every command on every context fail while <see cref="Outage.Unavailable"/>, as if the database went away.</summary>
     public Outage Outage { get; } = new();
 
-    /// <summary>A context as the background services get it, from the same registration as the requests'.</summary>
-    public ShopContext CreateDbContext() => new(ContextOptions().AddInterceptors(AfterRead).Options);
+    public NodeQueue Queue => _services.GetRequiredService<NodeQueue>();
 
-    /// <summary>A context for seeding rows in a test, which no host would do, so without the hand-over to the channel.</summary>
-    public ShopContext CreateSeedContext() => new(new DbContextOptionsBuilder<ShopContext>().UseSqlite(_connection).Options);
+    public PlugboardEventsOptions Options => _services.GetRequiredService<IOptions<PlugboardEventsOptions>>().Value;
 
-    /// <summary>Another module's context on the same database: it maps the event tables without owning them.</summary>
-    public BillingPublishingContext CreateBillingContext() => new(new DbContextOptionsBuilder<BillingPublishingContext>().UseSqlite(_connection).UsePlugboardEvents(_interceptor, owner: false).Options);
+    public IReadOnlyList<IHostedService> HostedServices => _services.GetServices<IHostedService>().ToArray();
 
-    public List<DeliveryQueueItem> Published()
+    public ShopContext CreateContext() => _services.GetRequiredService<IDbContextFactory<ShopContext>>().CreateDbContext();
+
+    public BillingPublishingContext CreateBillingContext() => _services.GetRequiredService<IDbContextFactory<BillingPublishingContext>>().CreateDbContext();
+
+    public ShopContext CreateSeedContext() => new(new DbContextOptionsBuilder<ShopContext>().UseSqlite(_database).Options);
+
+    public IReadOnlyList<DeliveryQueueItem> Published() => Queue.Drain();
+
+    public void Dispose()
     {
-        var offered = new List<DeliveryQueueItem>();
-
-        while (Channel.Reader.TryRead(out DeliveryQueueItem? delivery))
-        {
-            offered.Add(delivery);
-        }
-
-        return offered;
+        _services.Dispose();
+        _connection.Dispose();
     }
-
-    public void Dispose() => _connection.Dispose();
-
-    private DbContextOptionsBuilder<ShopContext> ContextOptions() => new DbContextOptionsBuilder<ShopContext>().UseSqlite(_connection).UsePlugboardEvents(_interceptor, owner: true).AddInterceptors(Outage);
 }
 
 /// <summary>The context that owns the event tables, and publishes too.</summary>
@@ -92,6 +84,8 @@ internal sealed class ShopContext(DbContextOptions<ShopContext> options) : DbCon
 
     public DbSet<DeliveryNode> DeliveryNodes => Set<DeliveryNode>();
 
+    public EventOutbox Outbox { get; } = new();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<Order>().HasKey(o => o.Id);
@@ -108,10 +102,51 @@ internal sealed class BillingPublishingContext(DbContextOptions<BillingPublishin
 
     public DbSet<DeliveryQueueItem> Deliveries => Set<DeliveryQueueItem>();
 
+    public EventOutbox Outbox { get; } = new();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<Invoice>().HasKey(i => i.Id);
         modelBuilder.StoreDateTimeOffsetAsNumber();
+    }
+}
+
+internal static class NodeQueueExtensions
+{
+    public static async Task<DeliveryQueueItem> TakeAsync(this NodeQueue queue)
+    {
+        await foreach (DeliveryQueueItem delivery in queue.DeliverAsync(CancellationToken.None))
+        {
+            return delivery;
+        }
+
+        throw new InvalidOperationException("The queue ended.");
+    }
+
+    public static IReadOnlyList<DeliveryQueueItem> Drain(this NodeQueue queue)
+    {
+        var offered = new List<DeliveryQueueItem>();
+        using var stop = new CancellationTokenSource();
+        IAsyncEnumerator<DeliveryQueueItem> reader = queue.DeliverAsync(stop.Token).GetAsyncEnumerator(stop.Token);
+
+        while (true)
+        {
+            ValueTask<bool> next = reader.MoveNextAsync();
+
+            if (!next.IsCompleted)
+            {
+                stop.Cancel();
+                Assert.That(async () => await next, Throws.InstanceOf<OperationCanceledException>());
+                return offered;
+            }
+
+            if (!next.Result)
+            {
+                return offered;
+            }
+
+            offered.Add(reader.Current);
+        }
     }
 }
 
@@ -164,7 +199,11 @@ internal sealed record OrderPlaced(int OrderId);
 
 internal sealed class Outage : DbCommandInterceptor
 {
+    private int _failed;
+
     public bool Unavailable { get; set; }
+
+    public int Failed => Volatile.Read(ref _failed);
 
     public override InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result) => Check(result);
 
@@ -178,8 +217,19 @@ internal sealed class Outage : DbCommandInterceptor
 
     public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<object> result, CancellationToken cancellationToken = default) => ValueTask.FromResult(Check(result));
 
-    private T Check<T>(T result) => Unavailable ? throw new InvalidOperationException("The database is unavailable.") : result;
+    private T Check<T>(T result)
+    {
+        if (!Unavailable)
+        {
+            return result;
+        }
+
+        Interlocked.Increment(ref _failed);
+        throw new OutageException();
+    }
 }
+
+internal sealed class OutageException() : DbException("The database is unavailable.");
 
 internal sealed class AfterReadHook : DbCommandInterceptor
 {
@@ -187,7 +237,7 @@ internal sealed class AfterReadHook : DbCommandInterceptor
 
     public override async ValueTask<InterceptionResult> DataReaderClosingAsync(DbCommand command, DataReaderClosingEventData eventData, InterceptionResult result)
     {
-        if (Once is { } once && command.CommandText.Contains(EventTables.DeliveryQueue, StringComparison.Ordinal))
+        if (Once is { } once && command.CommandText.Contains(EventTables.DeliveryQueue, StringComparison.Ordinal) && command.CommandText.Contains(EventTables.Events, StringComparison.Ordinal))
         {
             Once = null;
             await once();

@@ -1,4 +1,3 @@
-using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
@@ -17,6 +16,7 @@ public static class PlugboardEventsServiceCollectionExtensions
         services.AddOptions<PlugboardEventsOptions>()
             .Validate(static o => o.SweepInterval > TimeSpan.Zero, "SweepInterval must be positive.")
             .Validate(static o => o.NodeTimeout > TimeSpan.Zero, "NodeTimeout must be positive.")
+            .Validate(static o => o.StaleDeliveryTimeout > TimeSpan.Zero, "StaleDeliveryTimeout must be positive.")
             .Validate(static o => o.Concurrency > 0, "Concurrency must be positive.")
             .Validate(static o => o.ChannelCapacity > 0, "ChannelCapacity must be positive.")
             .ValidateOnStart();
@@ -28,10 +28,7 @@ public static class PlugboardEventsServiceCollectionExtensions
 
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton(new EventStore(typeof(TContext)));
-        services.TryAddSingleton(static sp => Channel.CreateBounded<DeliveryQueueItem>(new BoundedChannelOptions(sp.GetRequiredService<IOptions<PlugboardEventsOptions>>().Value.ChannelCapacity)
-        {
-            FullMode = BoundedChannelFullMode.Wait,
-        }));
+        services.TryAddSingleton<NodeQueue>();
         // Started in this order and stopped in reverse: the host row exists before any row is reserved and outlives
         // the processor's release; the sweeper stops publishing before the processor stops reading.
         services.AddHostedService<NodeHeartbeatService<TContext>>();
@@ -49,7 +46,8 @@ public static class PlugboardEventsServiceCollectionExtensions
     public static IServiceCollection AddEventContext<TContext>(this IServiceCollection services)
         where TContext : DbContext, IPublishingContext
     {
-        services.TryAddSingleton<EventContextInterceptor>();
+        services.TryAddSingleton<PublishingContextInterceptor>();
+        services.TryAddSingleton<PublishingTransactionInterceptor>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IDbContextOptionsConfiguration<TContext>, EventContextConfiguration<TContext>>());
         return services;
     }
@@ -63,7 +61,8 @@ public static class PlugboardEventsServiceCollectionExtensions
     {
         public void Configure(IServiceProvider serviceProvider, DbContextOptionsBuilder optionsBuilder) =>
             optionsBuilder.UsePlugboardEvents(
-                serviceProvider.GetRequiredService<EventContextInterceptor>(),
+                serviceProvider.GetRequiredService<PublishingContextInterceptor>(),
+                serviceProvider.GetRequiredService<PublishingTransactionInterceptor>(),
                 owner: serviceProvider.GetService<EventStore>()?.ContextType == typeof(TContext));
     }
 }

@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using static Plugboard.Events.Retry;
 
 namespace Plugboard.Events;
 
@@ -64,7 +65,14 @@ internal sealed partial class NodeHeartbeatService<TContext>(
 
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
         {
-            await BeatAsync(stoppingToken).ConfigureAwait(false);
+            try
+            {
+                await BeatAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (IsDatabaseFailure(exception))
+            {
+                LogBeatFailed(exception);
+            }
         }
     }
 
@@ -83,13 +91,15 @@ internal sealed partial class NodeHeartbeatService<TContext>(
             await ReleaseDeliveriesAsync(cancellationToken).ConfigureAwait(false);
             await RemoveNodeAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (IsDatabaseFailure(exception))
         {
-            LogReleaseFailed(exception, _node, _options.NodeTimeout);
+            LogReleaseFailed(exception);
         }
     }
 
-    [LoggerMessage(Level = LogLevel.Error,
-        Message = "Releasing the deliveries of node {Node} on shutdown failed; they free up after {NodeTimeout}")]
-    private partial void LogReleaseFailed(Exception exception, NodeId node, TimeSpan nodeTimeout);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The deliveries of this node could not be released on shutdown, other nodes take them over after the node timeout")]
+    private partial void LogReleaseFailed(Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The heartbeat could not be written, trying again on the next beat")]
+    private partial void LogBeatFailed(Exception exception);
 }

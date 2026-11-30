@@ -1,19 +1,18 @@
-using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using static Plugboard.Events.Jitter;
+using static Plugboard.Events.Retry;
 
 namespace Plugboard.Events;
 
 /// <summary>
-/// Periodically publishes the due deliveries on the channel: this host's own retries and postponements, and the
-/// deliveries nobody owns, which it reserves first.
+/// Periodically makes sure the in memory queue and database stay in sync.
 /// </summary>
 internal sealed partial class DeliveryQueueSweeper<TContext>(
     IDbContextFactory<TContext> contexts,
-    Channel<DeliveryQueueItem> channel,
+    NodeQueue queue,
     IOptions<PlugboardEventsOptions> options,
     TimeProvider time,
     ILogger<DeliveryQueueSweeper<TContext>> logger) : BackgroundService
@@ -29,11 +28,11 @@ internal sealed partial class DeliveryQueueSweeper<TContext>(
         await RemoveDeadNodesAsync(ct).ConfigureAwait(false);
         await FreeDeliveriesWithoutNodeAsync(ct).ConfigureAwait(false);
 
-        int postponed = await RepeatUntilEmptyAsync(SweepPostponedAsync, ct).ConfigureAwait(false);
-        int unclaimed = await RepeatUntilEmptyAsync(SweepUnclaimedAsync, ct).ConfigureAwait(false);
-        int created = await RepeatUntilEmptyAsync(SweepNewAsync, ct).ConfigureAwait(false);
+        await RepeatUntilEmptyAsync(SweepPostponedAsync, ct).ConfigureAwait(false);
+        await RepeatUntilEmptyAsync(SweepUnclaimedAsync, ct).ConfigureAwait(false);
+        await RepeatUntilEmptyAsync(SweepNewAsync, ct).ConfigureAwait(false);
 
-        LogSwept(postponed + unclaimed + created);
+        await RequeueOldestStaleAsync(ct).ConfigureAwait(false);
     }
 
     private async Task RemoveDeadNodesAsync(CancellationToken ct)
@@ -81,19 +80,40 @@ internal sealed partial class DeliveryQueueSweeper<TContext>(
         LogFreed(freed);
     }
 
-    private static async Task<int> RepeatUntilEmptyAsync(Func<CancellationToken, Task<int>> sweepPage,
-        CancellationToken ct)
+    private static async Task RepeatUntilEmptyAsync(Func<CancellationToken, Task<int>> sweepPage, CancellationToken ct)
     {
-        int total = 0;
         int count;
-
         do
         {
-            count = await sweepPage(ct).ConfigureAwait(false);
-            total += count;
-        } while (count > 0);
+            try
+            {
+                count = await sweepPage(ct).ConfigureAwait(false);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                return;
+            }
 
-        return total;
+        } while (count > 0);
+    }
+
+    private async Task RequeueOldestStaleAsync(CancellationToken ct)
+    {
+        DateTimeOffset staleBefore = time.GetUtcNow() - _options.StaleDeliveryTimeout;
+        await using TContext context = await contexts.CreateDbContextAsync(ct).ConfigureAwait(false);
+
+        List<DeliveryQueueItem> items = await context.DeliveryQueue
+            .AsNoTracking()
+            .Include(delivery => delivery.Event)
+            .Where(delivery => delivery.UpdatedAt < staleBefore)
+            .Where(delivery => delivery.LockedBy == _node)
+            .Where(delivery => delivery.NotBefore == null)
+            .OrderBy(delivery => delivery.UpdatedAt)
+            .Take(BatchSize)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        await queue.EnqueueAsync(items, ct).ConfigureAwait(false);
     }
 
     private async Task<int> SweepPostponedAsync(CancellationToken ct)
@@ -117,22 +137,22 @@ internal sealed partial class DeliveryQueueSweeper<TContext>(
         return page.Count;
     }
 
-    private async Task<int> SweepUnclaimedAsync(CancellationToken cancellationToken)
+    private async Task<int> SweepUnclaimedAsync(CancellationToken ct)
     {
         DateTimeOffset now = time.GetUtcNow();
-        await using TContext context = await contexts.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using TContext context = await contexts.CreateDbContextAsync(ct).ConfigureAwait(false);
 
         List<DeliveryQueueItem> page = await context.DeliveryQueue
             .Include(d => d.Event)
             .Where(d => (d.LockedBy == null) && (d.NotBefore <= now))
             .OrderBy(d => d.NotBefore)
             .Take(BatchSize)
-            .ToListAsync(cancellationToken)
+            .ToListAsync(ct)
             .ConfigureAwait(false);
 
         foreach (DeliveryQueueItem delivery in page)
         {
-            await PublishAsync(context, delivery, cancellationToken).ConfigureAwait(false);
+            await PublishAsync(context, delivery, ct).ConfigureAwait(false);
         }
 
         return page.Count;
@@ -162,7 +182,7 @@ internal sealed partial class DeliveryQueueSweeper<TContext>(
     {
         await context.ReserveAsync(delivery, _node, time.GetUtcNow(), cancellationToken).ConfigureAwait(false);
         context.Entry(delivery).State = EntityState.Detached;
-        await channel.Writer.WriteAsync(delivery, cancellationToken).ConfigureAwait(false);
+        await queue.EnqueueAsync(delivery, cancellationToken).ConfigureAwait(false);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -175,9 +195,9 @@ internal sealed partial class DeliveryQueueSweeper<TContext>(
             {
                 await SweepAsync(stoppingToken).ConfigureAwait(false);
             }
-            catch (DbUpdateConcurrencyException)
+            catch (Exception exception) when (IsDatabaseFailure(exception))
             {
-                LogAlreadyClaimed();
+                LogSweepFailed(exception);
             }
 
             timer.Period = Jittered(_options.SweepInterval);
@@ -188,9 +208,7 @@ internal sealed partial class DeliveryQueueSweeper<TContext>(
         Message = "Freed {Freed} deliveries of nodes without a live heartbeat")]
     private partial void LogFreed(int freed);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Swept {Published} due deliveries into the channel")]
-    private partial void LogSwept(int published);
-
-    [LoggerMessage(Level = LogLevel.Debug, Message = "A delivery was already claimed by another processor, the rest of this sweep is skipped")]
-    private partial void LogAlreadyClaimed();
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "The sweep failed on the database, trying again on the next sweep")]
+    private partial void LogSweepFailed(Exception exception);
 }

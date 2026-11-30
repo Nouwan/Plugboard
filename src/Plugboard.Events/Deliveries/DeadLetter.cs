@@ -42,6 +42,9 @@ internal sealed class DeadLetterConfiguration : IEntityTypeConfiguration<DeadLet
         builder.HasKey(deadLetter => deadLetter.Id);
         builder.Property(deadLetter => deadLetter.Id).ValueGeneratedNever();
         builder.Property(deadLetter => deadLetter.Subscription).HasMaxLength(200);
+        builder.Property(deadLetter => deadLetter.Attempts);
+        builder.Property(deadLetter => deadLetter.Error);
+        builder.Property(deadLetter => deadLetter.FailedAt);
         builder.HasOne(deadLetter => deadLetter.Event).WithMany().HasForeignKey(x => x.EventId)
             .OnDelete(DeleteBehavior.Restrict);
     }

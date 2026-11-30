@@ -43,7 +43,7 @@ internal sealed class EventGeneratorTests
         {
             extension(IServiceCollection services)
             {
-                /// <summary>Registers every IEventContext and subscribes every handler declared in this assembly.</summary>
+                /// <summary>Registers every IPublishingContext and subscribes every handler declared in this assembly.</summary>
                 public IServiceCollection AddTestAssemblyEvents()
                 {
                     return services.AddSubscriptions(static events =>
@@ -262,19 +262,20 @@ internal sealed class EventGeneratorTests
                 using Microsoft.EntityFrameworkCore;
                 using Plugboard.Events;
 
-                public sealed class ShopContext(DbContextOptions<ShopContext> options) : DbContext(options), IEventStoreContext
+                public sealed class ShopContext(DbContextOptions<ShopContext> options) : DbContext(options), IEventStoreContext, IPublishingContext
                 {
                     public DbSet<EventEnvelope> Events => Set<EventEnvelope>();
-                    public DbSet<EventDelivery> Deliveries => Set<EventDelivery>();
+                    public DbSet<DeliveryQueueItem> DeliveryQueue => Set<DeliveryQueueItem>();
+                    public DbSet<DeliveryQueueItem> Deliveries => Set<DeliveryQueueItem>();
                     public DbSet<DeliveryHistory> DeliveryHistory => Set<DeliveryHistory>();
                     public DbSet<DeadLetter> DeadLetters => Set<DeadLetter>();
-                    public DbSet<EventHost> EventHosts => Set<EventHost>();
+                    public DbSet<DeliveryNode> DeliveryNodes => Set<DeliveryNode>();
                 }
 
-                public abstract class ModuleContextBase(DbContextOptions options) : DbContext(options), IEventContext
+                public abstract class ModuleContextBase(DbContextOptions options) : DbContext(options), IPublishingContext
                 {
                     public DbSet<EventEnvelope> Events => Set<EventEnvelope>();
-                    public DbSet<EventDelivery> Deliveries => Set<EventDelivery>();
+                    public DbSet<DeliveryQueueItem> Deliveries => Set<DeliveryQueueItem>();
                 }
 
                 public sealed class BillingContext(DbContextOptions<BillingContext> options) : ModuleContextBase(options);

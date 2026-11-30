@@ -8,11 +8,10 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
-using System.Threading.Channels;
 
 namespace Plugboard.Events.Tests;
 
-/// <summary>Publishing through an IEventContext or an entity's outbox: stored with SaveChanges, handed to the channel once committed.</summary>
+/// <summary>Publishing through an IPublishingContext or an entity's outbox: stored with SaveChanges, handed to the channel once committed.</summary>
 [TestFixture]
 internal sealed class EventPublisherTests
 {
@@ -28,14 +27,14 @@ internal sealed class EventPublisherTests
         using var db = new SqliteFixture(TwoSubscriptions);
         var order = new Order { Id = 1 };
 
-        await using (ShopContext context = db.CreateScopedContext())
+        await using (ShopContext context = db.CreateContext())
         {
             order.Place();
             context.Orders.Add(order);
             await context.SaveChangesAsync();
         }
 
-        await using ShopContext check = db.CreateDbContext();
+        await using ShopContext check = db.CreateContext();
         EventEnvelope envelope = await check.Events.SingleAsync();
         List<DeliveryQueueItem> queue = await check.DeliveryQueue.OrderBy(d => d.Subscription).ToListAsync();
 
@@ -53,14 +52,14 @@ internal sealed class EventPublisherTests
     {
         using var db = new SqliteFixture(TwoSubscriptions);
 
-        await using (ShopContext context = db.CreateScopedContext())
+        await using (ShopContext context = db.CreateContext())
         {
             // A service that changed something elsewhere publishes and saves the context itself.
             context.Publish(new OrderPlaced(1));
             await context.SaveChangesAsync();
         }
 
-        await using ShopContext check = db.CreateDbContext();
+        await using ShopContext check = db.CreateContext();
         Assert.That(await check.DeliveryQueue.CountAsync(), Is.EqualTo(2));
         Assert.That(db.Published().Select(d => d.Event.Payload), Is.EquivalentTo(["""{"OrderId":1}""", """{"OrderId":1}"""]));
     }
@@ -73,7 +72,7 @@ internal sealed class EventPublisherTests
             .AddSingleton(NullLoggerFactory.Instance).AddLogging()
             .AddDbContextFactory<ShopContext>(o => o.UseSqlite(connection))
             .AddDbContextFactory<BillingPublishingContext>(o => o.UseSqlite(connection))
-            .AddEventContext<ShopContext>()    // what the generated registration does for every IEventContext in a module, in any order
+            .AddEventContext<ShopContext>()    // what the generated registration does for every IPublishingContext in a module, in any order
             .AddPlugboardEvents<ShopContext>()
             .AddEventContext<BillingPublishingContext>()
             .BuildServiceProvider(validateScopes: true);
@@ -83,8 +82,8 @@ internal sealed class EventPublisherTests
 
         Assert.That(services.GetServices<IHostedService>().Select(s => s.GetType().GetGenericTypeDefinition()),
             Is.EqualTo([typeof(NodeHeartbeatService<>), typeof(DeliveryQueueProcessor<>), typeof(DeliveryQueueSweeper<>)]));
-        Assert.That(Interceptors(shop).OfType<EventContextInterceptor>().Count(), Is.EqualTo(1));
-        Assert.That(Interceptors(billingPublishing).OfType<EventContextInterceptor>().Count(), Is.EqualTo(1));
+        Assert.That(Interceptors(shop).OfType<PublishingContextInterceptor>().Count(), Is.EqualTo(1));
+        Assert.That(Interceptors(billingPublishing).OfType<PublishingContextInterceptor>().Count(), Is.EqualTo(1));
         Assert.That(shop.GetService<IDesignTimeModel>().Model.FindEntityType(typeof(DeliveryQueueItem))!.IsTableExcludedFromMigrations(), Is.False, "the context that owns the tables migrates them");
         Assert.That(billingPublishing.GetService<IDesignTimeModel>().Model.FindEntityType(typeof(DeliveryQueueItem))!.IsTableExcludedFromMigrations(), Is.True, "every other context maps them without migrating");
     }
@@ -97,7 +96,7 @@ internal sealed class EventPublisherTests
     {
         using var db = new SqliteFixture(TwoSubscriptions);
 
-        await using ShopContext context = db.CreateScopedContext();
+        await using ShopContext context = db.CreateContext();
         await using (IDbContextTransaction transaction = await context.Database.BeginTransactionAsync())
         {
             context.Publish(new OrderPlaced(1));
@@ -117,7 +116,7 @@ internal sealed class EventPublisherTests
     {
         using var db = new SqliteFixture(TwoSubscriptions);
 
-        await using ShopContext context = db.CreateScopedContext();
+        await using ShopContext context = db.CreateContext();
         await using (IDbContextTransaction transaction = await context.Database.BeginTransactionAsync())
         {
             context.Publish(new OrderPlaced(1));
@@ -137,7 +136,7 @@ internal sealed class EventPublisherTests
     {
         using var db = new SqliteFixture(TwoSubscriptions);
 
-        using ShopContext context = db.CreateScopedContext();
+        using ShopContext context = db.CreateContext();
         using (IDbContextTransaction transaction = context.Database.BeginTransaction())
         {
             context.Publish(new OrderPlaced(1));
@@ -152,24 +151,30 @@ internal sealed class EventPublisherTests
     [Test]
     public async Task SaveChanges_InsideATransactionLeftOpenOnAPooledContext_ShouldNotPublishOnTheNextLease()
     {
-        using var db = new SqliteFixture(TwoSubscriptions);
+        using var connection = new SqliteConnection("DataSource=:memory:");
+        connection.Open();
+        await using ServiceProvider services = PooledServices(connection);
+        var queue = services.GetRequiredService<NodeQueue>();
 
-        await using ShopContext context = db.CreateScopedContext();
-        await using (await context.Database.BeginTransactionAsync())
+        using (IServiceScope scope = services.CreateScope())
         {
+            ShopContext context = scope.ServiceProvider.GetRequiredService<ShopContext>();
+            await context.Database.EnsureCreatedAsync();
+            await context.Database.BeginTransactionAsync();
             context.Publish(new OrderPlaced(1));
             await context.SaveChangesAsync();
-        } // disposed without commit: rolled back, and the pool would reset the context now
+        }
 
-        context.ChangeTracker.Clear();
-        await using (IDbContextTransaction next = await context.Database.BeginTransactionAsync())
+        using (IServiceScope scope = services.CreateScope())
         {
+            ShopContext context = scope.ServiceProvider.GetRequiredService<ShopContext>();
+            await using IDbContextTransaction next = await context.Database.BeginTransactionAsync();
             context.Publish(new OrderPlaced(2));
             await context.SaveChangesAsync();
             await next.CommitAsync();
         }
 
-        Assert.That(db.Published().Select(d => d.Event.Payload), Is.EquivalentTo(["""{"OrderId":2}""", """{"OrderId":2}"""]));
+        Assert.That(queue.Drain().Select(d => d.Event.Payload), Is.EqualTo(["""{"OrderId":2}"""]));
     }
 
     [Test]
@@ -183,7 +188,7 @@ internal sealed class EventPublisherTests
             .AddEventContext<ShopContext>()
             .AddSubscriptions(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) => Task.CompletedTask))
             .BuildServiceProvider(validateScopes: true);
-        var channel = services.GetRequiredService<Channel<DeliveryQueueItem>>();
+        var queue = services.GetRequiredService<NodeQueue>();
 
         using (IServiceScope scope = services.CreateScope())
         {
@@ -200,16 +205,16 @@ internal sealed class EventPublisherTests
             await context.SaveChangesAsync();
         }
 
-        Assert.That((await channel.Reader.ReadAsync()).Event.Payload, Is.EqualTo("""{"OrderId":1}"""));
-        Assert.That((await channel.Reader.ReadAsync()).Event.Payload, Is.EqualTo("""{"OrderId":2}"""));
-        Assert.That(channel.Reader.TryRead(out _), Is.False);
+        Assert.That((await queue.TakeAsync()).Event.Payload, Is.EqualTo("""{"OrderId":1}"""));
+        Assert.That((await queue.TakeAsync()).Event.Payload, Is.EqualTo("""{"OrderId":2}"""));
+        Assert.That(queue.Drain(), Is.Empty);
     }
 
     [Test]
     public void Publish_WithTypeNotMarkedAsEvent_ShouldThrow()
     {
         using var db = new SqliteFixture(TwoSubscriptions);
-        using ShopContext context = db.CreateScopedContext();
+        using ShopContext context = db.CreateContext();
 
         Assert.That(() => context.Publish(new Order()), Throws.ArgumentException.With.Message.Contains("[Event]"));
     }
@@ -229,7 +234,7 @@ internal sealed class EventPublisherTests
         var order = new Order { Id = 1 };
         order.Place();
 
-        await using ShopContext context = db.CreateScopedContext();
+        await using ShopContext context = db.CreateContext();
         context.Orders.Add(order);
         db.Outage.Unavailable = true;
         Assert.That(() => context.SaveChangesAsync(), Throws.Exception);
@@ -237,7 +242,7 @@ internal sealed class EventPublisherTests
         db.Outage.Unavailable = false;
         await context.SaveChangesAsync();
 
-        await using ShopContext check = db.CreateDbContext();
+        await using ShopContext check = db.CreateContext();
         Assert.That(await check.Events.CountAsync(), Is.EqualTo(1));
         Assert.That(await check.DeliveryQueue.CountAsync(), Is.EqualTo(2));
         Assert.That(db.Published(), Has.Count.EqualTo(2));
@@ -249,14 +254,14 @@ internal sealed class EventPublisherTests
         using var db = new SqliteFixture(TwoSubscriptions);
         var order = new Order { Id = 1 };
 
-        await using ShopContext context = db.CreateScopedContext();
+        await using ShopContext context = db.CreateContext();
         order.Place();
         context.Orders.Add(order);
         await context.SaveChangesAsync();
         order.Place();
         await context.SaveChangesAsync();
 
-        await using ShopContext check = db.CreateDbContext();
+        await using ShopContext check = db.CreateContext();
         Assert.That(await check.Events.CountAsync(), Is.EqualTo(2));
         Assert.That(db.Published(), Has.Count.EqualTo(4));
     }
@@ -266,7 +271,7 @@ internal sealed class EventPublisherTests
     {
         using var db = new SqliteFixture(TwoSubscriptions);
 
-        await using ShopContext context = db.CreateScopedContext();
+        await using ShopContext context = db.CreateContext();
         context.Publish(new OrderPlaced(1));
         await context.SaveChangesAsync();
         context.Publish(new OrderPlaced(2));
@@ -280,7 +285,7 @@ internal sealed class EventPublisherTests
     {
         using var db = new SqliteFixture(TwoSubscriptions);
 
-        await using ShopContext context = db.CreateScopedContext();
+        await using ShopContext context = db.CreateContext();
         context.Orders.Add(new Order { Id = 1 });
         context.Publish(new OrderPlaced(1));
         db.Outage.Unavailable = true;
@@ -290,35 +295,72 @@ internal sealed class EventPublisherTests
         db.Outage.Unavailable = false;
         await context.SaveChangesAsync();
 
-        await using ShopContext check = db.CreateDbContext();
+        await using ShopContext check = db.CreateContext();
         Assert.That(await check.DeliveryQueue.CountAsync(), Is.EqualTo(2));
         Assert.That(db.Published(), Has.Count.EqualTo(2));
     }
 
     [Test]
-    public async Task SaveChanges_AfterAFailedSaveWasDiscarded_ShouldPublishNothingOfIt()
+    public async Task SaveChanges_AfterATransactionWasDisposedWithoutCommit_ShouldPublishNothingOfIt()
     {
         using var db = new SqliteFixture(TwoSubscriptions);
 
-        await using ShopContext context = db.CreateScopedContext();
-        context.Publish(new OrderPlaced(1));
-        db.Outage.Unavailable = true;
-        Assert.That(() => context.SaveChangesAsync(), Throws.Exception);
-        db.Outage.Unavailable = false;
+        await using ShopContext context = db.CreateContext();
+        await using (await context.Database.BeginTransactionAsync())
+        {
+            context.Publish(new OrderPlaced(1));
+            await context.SaveChangesAsync();
+        }
 
-        context.ChangeTracker.Clear(); // what a pooled context does on its way back to the pool
-        context.Orders.Add(new Order { Id = 2 });
+        context.Publish(new OrderPlaced(2));
         await context.SaveChangesAsync();
 
-        Assert.That(db.Published(), Is.Empty);
+        Assert.That(db.Published().Select(d => d.Event.Payload), Is.EquivalentTo(["""{"OrderId":2}""", """{"OrderId":2}"""]));
     }
+
+    [Test]
+    public async Task SaveChanges_AfterAFailedSaveWasDiscardedOnAPooledContext_ShouldPublishNothingOfIt()
+    {
+        using var connection = new SqliteConnection("DataSource=:memory:");
+        connection.Open();
+        var outage = new Outage();
+        await using ServiceProvider services = PooledServices(connection, outage);
+        var queue = services.GetRequiredService<NodeQueue>();
+
+        using (IServiceScope scope = services.CreateScope())
+        {
+            ShopContext context = scope.ServiceProvider.GetRequiredService<ShopContext>();
+            await context.Database.EnsureCreatedAsync();
+            context.Publish(new OrderPlaced(1));
+            outage.Unavailable = true;
+            Assert.That(() => context.SaveChangesAsync(), Throws.Exception);
+            outage.Unavailable = false;
+        }
+
+        using (IServiceScope scope = services.CreateScope())
+        {
+            ShopContext context = scope.ServiceProvider.GetRequiredService<ShopContext>();
+            context.Orders.Add(new Order { Id = 2 });
+            await context.SaveChangesAsync();
+        }
+
+        Assert.That(queue.Drain(), Is.Empty);
+    }
+
+    private static ServiceProvider PooledServices(SqliteConnection connection, Outage? outage = null) =>
+        new ServiceCollection()
+            .AddDbContextPool<ShopContext>(o => o.UseSqlite(connection).AddInterceptors(outage ?? new Outage()))
+            .AddPlugboardEvents<ShopContext>()
+            .AddEventContext<ShopContext>()
+            .AddSubscriptions(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) => Task.CompletedTask))
+            .BuildServiceProvider(validateScopes: true);
 
     [Test]
     public void SaveChanges_Synchronously_ShouldPublishToo()
     {
         using var db = new SqliteFixture(TwoSubscriptions);
 
-        using ShopContext context = db.CreateScopedContext();
+        using ShopContext context = db.CreateContext();
         context.Publish(new OrderPlaced(1));
         context.SaveChanges();
 
@@ -330,13 +372,13 @@ internal sealed class EventPublisherTests
     {
         using var db = new SqliteFixture();
 
-        await using (ShopContext context = db.CreateScopedContext())
+        await using (ShopContext context = db.CreateContext())
         {
             context.Publish(new OrderPlaced(1));
             await context.SaveChangesAsync();
         }
 
-        await using ShopContext check = db.CreateDbContext();
+        await using ShopContext check = db.CreateContext();
         Assert.That(await check.Events.CountAsync(), Is.EqualTo(1));
         Assert.That(await check.DeliveryQueue.CountAsync(), Is.Zero);
         Assert.That(db.Published(), Is.Empty);
@@ -356,7 +398,7 @@ internal sealed class EventPublisherTests
             await billingPublishing.SaveChangesAsync();
         }
 
-        await using ShopContext check = db.CreateDbContext();
+        await using ShopContext check = db.CreateContext();
         DeliveryQueueItem row = await check.DeliveryQueue.SingleAsync();
         Assert.That((row.Subscription, row.LockedBy), Is.EqualTo(("book-invoice", (NodeId?)NodeId.Current)));
         Assert.That(db.Published().Single().Event.Name, Is.EqualTo("invoice.issued"));
@@ -365,19 +407,19 @@ internal sealed class EventPublisherTests
     [Test]
     public async Task SaveChanges_WhenTheChannelIsFull_ShouldWaitForRoomInsteadOfDropping()
     {
-        using var db = new SqliteFixture(TwoSubscriptions, channelCapacity: 1);
-        db.Channel.Writer.TryWrite(DeliveryQueueItem.Create(EventEnvelope.Create(new OrderPlaced(0)), "filler", NodeId.Current, DateTimeOffset.UtcNow));
+        using var db = new SqliteFixture(TwoSubscriptions, static o => o.ChannelCapacity = 1);
+        await db.Queue.EnqueueAsync(DeliveryQueueItem.Create(EventEnvelope.Create(new OrderPlaced(0)), "filler", NodeId.Current, DateTimeOffset.UtcNow), CancellationToken.None);
 
-        await using ShopContext context = db.CreateScopedContext();
+        await using ShopContext context = db.CreateContext();
         context.Publish(new OrderPlaced(1));
         Task saving = context.SaveChangesAsync();
 
         await Task.Delay(100);
         Assert.That(saving.IsCompleted, Is.False, "two deliveries wait behind the filler");
-        Assert.That((await db.Channel.Reader.ReadAsync()).Subscription, Is.EqualTo("filler"));
+        Assert.That((await db.Queue.TakeAsync()).Subscription, Is.EqualTo("filler"));
         await Task.Delay(100);
         Assert.That(saving.IsCompleted, Is.False, "the second delivery still waits");
-        await db.Channel.Reader.ReadAsync();
+        await db.Queue.TakeAsync();
         await saving.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.That(db.Published(), Has.Count.EqualTo(1));
     }
@@ -394,7 +436,7 @@ internal sealed class EventPublisherTests
             await seed.SaveChangesAsync();
         }
 
-        await using ShopContext context = db.CreateDbContext();
+        await using ShopContext context = db.CreateContext();
         context.Events.Attach(envelope);
         // A finished row moving to history and a failed one to the dead letters, both tracked with their stored event.
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -410,14 +452,14 @@ internal sealed class EventPublisherTests
     {
         using var db = new SqliteFixture(TwoSubscriptions);
 
-        await using (ShopContext publishing = db.CreateScopedContext())
+        await using (ShopContext publishing = db.CreateContext())
         {
             publishing.Publish(new OrderPlaced(1));
             await publishing.SaveChangesAsync();
             db.Published();
         }
 
-        await using ShopContext context = db.CreateDbContext();
+        await using ShopContext context = db.CreateContext();
         List<DeliveryQueueItem> loaded = await context.DeliveryQueue.Include(d => d.Event).ToListAsync();
         context.DeliveryQueue.Attach(DeliveryQueueItem.Create(loaded[0].Event, "attached", NodeId.Current, DateTimeOffset.UtcNow));
         context.Orders.Add(new Order { Id = 2 });

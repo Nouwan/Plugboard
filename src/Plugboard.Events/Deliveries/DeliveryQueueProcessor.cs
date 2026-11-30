@@ -1,16 +1,16 @@
-using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using static Plugboard.Events.Retry;
 
 namespace Plugboard.Events;
 
 /// <summary>Runs the deliveries published on the channel and writes their outcomes back.</summary>
 internal sealed partial class DeliveryQueueProcessor<TContext>(
     IDbContextFactory<TContext> contextFactory,
-    Channel<DeliveryQueueItem> channel,
+    NodeQueue queue,
     ILogger<DeliveryQueueProcessor<TContext>> logger,
     IEnumerable<Subscription> subscriptions,
     IServiceScopeFactory scopes,
@@ -30,9 +30,10 @@ internal sealed partial class DeliveryQueueProcessor<TContext>(
 
     private async Task ReadEventsFromChannelAsync(CancellationToken stoppingToken)
     {
-        await foreach (DeliveryQueueItem delivery in channel.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
+        await foreach (DeliveryQueueItem delivery in queue.DeliverAsync(stoppingToken).ConfigureAwait(false))
         {
             await DeliverAsync(delivery, stoppingToken).ConfigureAwait(false);
+            queue.Complete(delivery.Id);
             LogDelivered(delivery.Id);
         }
     }
@@ -44,17 +45,15 @@ internal sealed partial class DeliveryQueueProcessor<TContext>(
 
         if (!_subscriptions.TryGetValue(delivery.Subscription, out Subscription? subscription))
         {
-            await context.DeadLetterAsync(delivery,
-                    $"No subscription named '{delivery.Subscription}' is registered on this host.", time.GetUtcNow(), stoppingToken)
-                .ConfigureAwait(false);
+            context.DeadLetter(delivery, $"No subscription named '{delivery.Subscription}' is registered on this host.", time.GetUtcNow());
+            await SaveOutcomeAsync(context, delivery, stoppingToken).ConfigureAwait(false);
             return;
         }
 
         if (delivery.Attempts > subscription.MaxAttempts)
         {
-            await context.DeadLetterAsync(delivery,
-                    $"Attempt {delivery.Attempts} is past the limit of {subscription.MaxAttempts}.", time.GetUtcNow(), stoppingToken)
-                .ConfigureAwait(false);
+            context.DeadLetter(delivery, $"Attempt {delivery.Attempts} is past the limit of {subscription.MaxAttempts}.", time.GetUtcNow());
+            await SaveOutcomeAsync(context, delivery, stoppingToken).ConfigureAwait(false);
             return;
         }
 
@@ -74,15 +73,31 @@ internal sealed partial class DeliveryQueueProcessor<TContext>(
         {
             if (delivery.Attempts >= subscription.MaxAttempts)
             {
-                await context.DeadLetterAsync(delivery, exception, time.GetUtcNow(), stoppingToken);
-                return;
+                context.DeadLetter(delivery, exception, time.GetUtcNow());
+            }
+            else
+            {
+                EventStoreExtensions.Retry(delivery, time.GetUtcNow());
             }
 
-            await context.RetryAsync(delivery, time.GetUtcNow(), stoppingToken);
+            await SaveOutcomeAsync(context, delivery, stoppingToken).ConfigureAwait(false);
             return;
         }
 
-        await context.FinishAsync(delivery, time.GetUtcNow(), stoppingToken).ConfigureAwait(false);
+        context.Finish(delivery, time.GetUtcNow());
+        await SaveOutcomeAsync(context, delivery, stoppingToken).ConfigureAwait(false);
+    }
+
+    private async Task SaveOutcomeAsync(TContext context, DeliveryQueueItem delivery, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await RetryForever(context.SaveChangesAsync, time, logger, stoppingToken).ConfigureAwait(false);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            LogTakenOver(delivery.Id);
+        }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -102,4 +117,7 @@ internal sealed partial class DeliveryQueueProcessor<TContext>(
 
     [LoggerMessage(LogLevel.Information, "Event delivery with id {EventDeliveryId} ran")]
     partial void LogDelivered(Guid eventDeliveryId);
+
+    [LoggerMessage(LogLevel.Warning, "Event delivery with id {EventDeliveryId} was taken over by another node, its outcome is not stored")]
+    partial void LogTakenOver(Guid eventDeliveryId);
 }

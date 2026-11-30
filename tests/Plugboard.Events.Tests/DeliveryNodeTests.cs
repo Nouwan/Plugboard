@@ -1,617 +1,736 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using NUnit.Framework;
+using NUnit.Framework.Constraints;
 
 namespace Plugboard.Events.Tests;
 
-/// <summary>The processor, sweeper and heartbeat against the real tables, on SQLite.</summary>
 [TestFixture]
 internal sealed class DeliveryNodeTests
 {
-    private static readonly NodeId Host1 = new("host-1");
-    private static readonly NodeId Host2 = new("host-2");
-    private static readonly DateTimeOffset Now = new(2026, 10, 24, 12, 0, 0, TimeSpan.Zero);
+    private const int PatienceInSeconds = 5;
+    private const int PollEveryMilliseconds = 5;
+    private const string Confirmation = "send-confirmation";
 
-    [Event("order.placed")]
-    private sealed record OrderPlaced(int OrderId);
+    private static readonly DateTimeOffset Start = new(2026, 11, 24, 12, 0, 0, TimeSpan.Zero);
+    private static readonly NodeId OtherNode = new() { Value = "other-node" };
 
-    private sealed class Mailer
+    [Test]
+    public async Task Publish_WithSucceedingHandler_ShouldRunItOnceAndMoveTheDeliveryToHistory()
     {
-        public List<int> Sent { get; } = [];
+        var handled = new ConcurrentQueue<(OrderPlaced Event, SubscriptionContext Context)>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (e, ctx, _, _) =>
+        {
+            handled.Enqueue((e, ctx));
+            return Task.CompletedTask;
+        }));
+        await node.StartAsync();
+        DateTimeOffset before = DateTimeOffset.UtcNow;
+
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
+
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        IReadOnlyList<DeliveryHistory> history = await node.HistoryAsync();
+        Assert.That(handled, Is.EqualTo([(new OrderPlaced(42), new SubscriptionContext(envelope.Id, envelope.OccurredAt, 1))]));
+        Assert.That(await node.QueueAsync(), Is.Empty);
+        Assert.That(history.Select(h => (h.EventId, h.Subscription, h.Attempts)), Is.EqualTo([(envelope.Id, Confirmation, 1)]));
+        Assert.That(history[0].FinishedAt, Is.InRange(before, DateTimeOffset.UtcNow));
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
     }
 
-    private sealed class Harness : IDisposable
+    [Test]
+    public async Task Publish_WithThrowingHandler_ShouldKeepTheDeliveryForThisNodeUntilTheBackoffPassed()
     {
-        public SqliteFixture Db { get; } = new(channelCapacity: DeliveryQueueSweeper<ShopContext>.BatchSize * 3);
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation,
+            (_, _, _, _) => throw new InvalidOperationException("mail server down")));
+        await node.StartAsync();
+        DateTimeOffset before = DateTimeOffset.UtcNow;
 
-        public Mailer Mailer { get; } = new();
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
 
-        public PlugboardEventsOptions Options { get; } = new() { Host = Host1.Value };
+        Assert.That(node.QueueAsync, Eventually(Has.One.Matches<DeliveryQueueItem>(d => d.NotBefore != null)));
+        IReadOnlyList<DeliveryQueueItem> queue = await node.QueueAsync();
+        Assert.That(queue.Select(d => (d.EventId, d.LockedBy, d.Attempts)), Is.EqualTo([(envelope.Id, (NodeId?)NodeId.Current, 1)]));
+        Assert.That(queue[0].UpdatedAt, Is.InRange(before, DateTimeOffset.UtcNow));
+        Assert.That(queue[0].NotBefore, Is.EqualTo(queue[0].UpdatedAt.AddMinutes(1)));
+        Assert.That(await node.HistoryAsync(), Is.Empty);
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
+    }
 
-        public FixedTime Time { get; } = new(Now);
-
-        public EventEnvelope Envelope { get; } = EventEnvelope.Create(new OrderPlaced(42));
-
-        public DeliveryQueueProcessor<ShopContext> Build(Action<SubscriptionBuilder> subscribe)
+    [Test]
+    public async Task Publish_WithTwoSubscriptions_ShouldTrackEachDeliveryOnItsOwn()
+    {
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b =>
         {
-            var builder = new SubscriptionBuilder();
-            subscribe(builder);
-            ServiceProvider services = new ServiceCollection().AddSingleton(Mailer).BuildServiceProvider();
-            return new DeliveryQueueProcessor<ShopContext>(Db, Db.Channel, builder.Build(), services.GetRequiredService<IServiceScopeFactory>(),
-                Time, Microsoft.Extensions.Options.Options.Create(Options), NullLogger<DeliveryQueueProcessor<ShopContext>>.Instance);
-        }
+            SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, _, _, _) => Task.CompletedTask);
+            SubscriptionServices.Register<OrderPlaced>(b, "audit", (_, _, _, _) => throw new InvalidOperationException("audit log down"));
+        });
+        await node.StartAsync();
 
-        public DeliveryQueueSweeper<ShopContext> BuildSweeper(NodeId? host = null) =>
-            new(Db, Db.Channel, Microsoft.Extensions.Options.Options.Create(host is null ? Options : new PlugboardEventsOptions { Host = host.Value.Value }), Time, NullLogger<DeliveryQueueSweeper<ShopContext>>.Instance);
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
 
-        public NodeHeartbeatService<ShopContext> BuildHeartbeat() =>
-            new(Db, Microsoft.Extensions.Options.Options.Create(Options), Time, NullLogger<NodeHeartbeatService<ShopContext>>.Instance);
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(node.QueueAsync, Eventually(Has.One.Matches<DeliveryQueueItem>(d => d.NotBefore != null)));
+        Assert.That((await node.HistoryAsync()).Select(h => (h.EventId, h.Subscription, h.Attempts)), Is.EqualTo([(envelope.Id, Confirmation, 1)]));
+        Assert.That((await node.QueueAsync()).Select(d => (d.EventId, d.Subscription, d.Attempts)), Is.EqualTo([(envelope.Id, "audit", 1)]));
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
+    }
 
-        /// <summary>Seeds one delivery of <see cref="Envelope"/> for send-confirmation, reserved for this host unless given.</summary>
-        public async Task<DeliveryQueueItem> Seed(DeliveryQueueItem? delivery = null) =>
-            await Seed(Envelope, delivery ?? Free().Reserve(Host1));
+    [Test]
+    public async Task Publish_WithHandlerRunningLongerThanItsMaxDuration_ShouldCancelItAndRetryLater()
+    {
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation,
+            (_, _, _, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct)).WithMaxDuration(TimeSpan.FromMilliseconds(50)));
+        await node.StartAsync();
 
-        /// <summary>Seeds the event once and the delivery in the queue; returns the row as the processor would hold it.</summary>
-        public async Task<DeliveryQueueItem> Seed(EventEnvelope envelope, DeliveryQueueItem deliveryQueueItem)
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
+
+        Assert.That(node.QueueAsync, Eventually(Has.One.Matches<DeliveryQueueItem>(d => d.NotBefore != null)));
+        IReadOnlyList<DeliveryQueueItem> queue = await node.QueueAsync();
+        Assert.That(queue.Select(d => (d.EventId, d.LockedBy, d.Attempts)), Is.EqualTo([(envelope.Id, (NodeId?)NodeId.Current, 1)]));
+        Assert.That(queue[0].NotBefore, Is.EqualTo(queue[0].UpdatedAt.AddMinutes(1)));
+        Assert.That(await node.HistoryAsync(), Is.Empty);
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
+    }
+
+    [Test]
+    public async Task Publish_WithDatabaseUnavailableWhenTheOutcomeIsStored_ShouldKeepTryingToStoreItWithoutRunningTheHandlerAgain()
+    {
+        var time = new FakeTimeProvider(Start);
+        int calls = 0;
+        Node? running = null;
+        await using var node = new Node(time, DefaultSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, _, _, _) =>
         {
-            await using ShopContext context = Db.CreateSeedContext();
+            Interlocked.Increment(ref calls);
+            running!.Db.Outage.Unavailable = true;
+            return Task.CompletedTask;
+        }));
+        running = node;
+        await node.StartAsync();
 
-            if (!await context.Events.AnyAsync(e => e.Id == envelope.Id))
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
+        Assert.That(() => node.Db.Outage.Failed, Eventually(Is.GreaterThan(0)));
+        node.Db.Outage.Unavailable = false;
+        await AdvanceUntilAsync(time, TimeSpan.FromSeconds(1), async () => (await node.HistoryAsync()).Count == 1);
+
+        Assert.That(calls, Is.EqualTo(1));
+        Assert.That((await node.HistoryAsync()).Select(h => (h.EventId, h.Attempts)), Is.EqualTo([(envelope.Id, 1)]));
+        Assert.That(await node.QueueAsync(), Is.Empty);
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
+    }
+
+    [Test]
+    public async Task Publish_WithDeliveryTakenOverByAnotherNodeWhileTheHandlerRan_ShouldDropItsOutcomeAndKeepDelivering()
+    {
+        Node? running = null;
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, async (e, _, _, ct) =>
+        {
+            if (e.OrderId == 1)
             {
-                context.Events.Add(envelope);
+                await using ShopContext context = running!.Db.CreateSeedContext();
+                await context.DeliveryQueue.ExecuteUpdateAsync(setters => setters
+                    .SetProperty(d => d.LockedBy, (NodeId?)OtherNode)
+                    .SetProperty(d => d.Attempts, 2), ct);
             }
-
-            context.DeliveryQueue.Add(deliveryQueueItem with { EventId = envelope.Id, Event = null! });
-            await context.SaveChangesAsync();
-            return deliveryQueueItem with { EventId = envelope.Id, Event = envelope };
-        }
-
-        public async Task Seed(params DeliveryNode[] hosts)
-        {
-            await using ShopContext context = Db.CreateDbContext();
-            context.Instances.AddRange(hosts);
-            await context.SaveChangesAsync();
-        }
-
-        /// <summary>A delivery nobody owns, never handed to a worker.</summary>
-        public DeliveryQueueItem Free(string handler = "send-confirmation") => new() { EventId = Envelope.Id, Subscription = handler };
-
-        public static EventEnvelope AnotherEvent() => EventEnvelope.Create(new OrderPlaced(0));
-
-        public async Task<List<DeliveryQueueItem>> Queue()
-        {
-            await using ShopContext context = Db.CreateDbContext();
-            return await context.DeliveryQueue.AsNoTracking().Include(d => d.Event).OrderBy(d => d.EventId).ToListAsync();
-        }
-
-        public async Task<DeliveryQueueItem> Row(DeliveryQueueItem deliveryQueueItem) => (await Queue()).Single(d => d.Id == deliveryQueueItem.Id);
-
-        public async Task<List<DeliveryHistory>> History()
-        {
-            await using ShopContext context = Db.CreateDbContext();
-            return await context.DeliveryHistory.AsNoTracking().Include(d => d.Event).ToListAsync();
-        }
-
-        public async Task<List<DeadLetter>> DeadLetters()
-        {
-            await using ShopContext context = Db.CreateDbContext();
-            return await context.DeadLetters.AsNoTracking().Include(d => d.Event).ToListAsync();
-        }
-
-        /// <summary>The rows without their stamp, for comparing against a transition made at another time.</summary>
-        public static List<DeliveryQueueItem> Unstamped(IEnumerable<DeliveryQueueItem> rows) => [.. rows.Select(Unstamped)];
-
-        public static DeliveryQueueItem Unstamped(DeliveryQueueItem row) => row with { UpdatedAt = default };
-
-        public async Task<List<DeliveryNode>> Hosts()
-        {
-            await using ShopContext context = Db.CreateDbContext();
-            return await context.Instances.AsNoTracking().OrderBy(h => h.Id).ToListAsync();
-        }
-
-        public void Dispose() => Db.Dispose();
-    }
-
-    [Test]
-    public async Task Process_WithSucceedingHandler_ShouldMoveToHistory()
-    {
-        using var h = new Harness();
-        HandlerContext? seen = null;
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) =>
-        {
-            seen = ctx;
-            sp.GetRequiredService<Mailer>().Sent.Add(e.OrderId);
-            return Task.CompletedTask;
         }));
+        running = node;
+        await node.SeedAsync(new DeliveryNode { Id = OtherNode, LastSeen = DateTimeOffset.UtcNow });
+        await node.StartAsync();
 
-        DeliveryQueueItem reserved = await h.Seed();
-        bool processed = await processor.ProcessAsync(reserved, CancellationToken.None);
+        EventEnvelope takenOver = await node.PublishAsync(new OrderPlaced(1));
+        Assert.That(node.QueueAsync, Eventually(Has.One.Matches<DeliveryQueueItem>(d => d.LockedBy == OtherNode)));
+        EventEnvelope next = await node.PublishAsync(new OrderPlaced(2));
 
-        Assert.That(processed, Is.True);
-        Assert.That(h.Mailer.Sent, Is.EqualTo([42]));
-        Assert.That(seen, Is.EqualTo(new HandlerContext(h.Envelope.Id, h.Envelope.OccurredAt, 1)));
-        Assert.That(await h.Queue(), Is.Empty);
-        DeliveryHistory row = (await h.History()).Single();
-        Assert.That(row, Is.EqualTo(new DeliveryHistory
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That((await node.HistoryAsync()).Select(h => h.EventId), Is.EqualTo([next.Id]));
+        Assert.That((await node.QueueAsync()).Select(d => (d.EventId, d.LockedBy, d.Attempts)), Is.EqualTo([(takenOver.Id, (NodeId?)OtherNode, 2)]));
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
+    }
+
+    [Test]
+    public async Task Sweep_WithFailedDelivery_ShouldRunItAgainOnlyAfterTheBackoffPassed()
+    {
+        var time = new FakeTimeProvider(Start);
+        var attempts = new ConcurrentQueue<(int Attempt, DateTimeOffset At)>();
+        await using var node = new Node(time, DefaultSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, ctx, _, _) =>
         {
-            Id = reserved.Id,
-            EventId = h.Envelope.Id,
-            Subscription = "send-confirmation",
-            Event = h.Envelope,
-            Attempts = 1,
-            FinishedAt = row.FinishedAt,
+            attempts.Enqueue((ctx.Attempt, time.GetUtcNow()));
+            return ctx.Attempt == 1 ? throw new InvalidOperationException("mail server down") : Task.CompletedTask;
         }));
-        Assert.That(row.FinishedAt, Is.EqualTo(DateTimeOffset.UtcNow).Within(TimeSpan.FromSeconds(5)));
+        await node.StartAsync();
+
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
+        await AdvanceUntilAsync(time, node.Options.SweepInterval, async () => (await node.HistoryAsync()).Count == 1);
+
+        Assert.That(attempts.Select(a => a.Attempt), Is.EqualTo([1, 2]));
+        Assert.That(attempts.Last().At, Is.GreaterThanOrEqualTo(attempts.First().At.AddMinutes(1)));
+        Assert.That(await node.QueueAsync(), Is.Empty);
+        Assert.That((await node.HistoryAsync()).Select(h => (h.EventId, h.Attempts)), Is.EqualTo([(envelope.Id, 2)]));
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
     }
 
     [Test]
-    public async Task Process_WithPostponingHandler_ShouldStayQueuedUntilTheDelayPasses()
+    public async Task Sweep_WithHandlerFailingEveryAttempt_ShouldBackOffLongerAndDeadLetterOnTheLastAttempt()
     {
-        using var h = new Harness();
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation",
-            (e, ctx, sp, ct) =>
-            {
-                ctx.Postpone(TimeSpan.FromMinutes(5));
-                return Task.CompletedTask;
-            }));
-        DeliveryQueueItem reserved = await h.Seed();
-
-        await processor.ProcessAsync(reserved, CancellationToken.None);
-
-        Assert.That(Harness.Unstamped((await h.Queue()).Single()), Is.EqualTo(Harness.Unstamped(reserved.Defer(Now.AddMinutes(5)))));
-    }
-
-    [Test]
-    public async Task Process_WithThrowingHandler_ShouldScheduleRetryWithBackoff()
-    {
-        using var h = new Harness();
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation",
-            (e, ctx, sp, ct) => throw new InvalidOperationException("mail server down")));
-        DeliveryQueueItem reserved = await h.Seed();
-
-        await processor.ProcessAsync(reserved, CancellationToken.None);
-
-        Assert.That(Harness.Unstamped((await h.Queue()).Single()), Is.EqualTo(Harness.Unstamped(reserved.Defer(Now + h.Options.Backoff(1)))));
-    }
-
-    [Test]
-    public async Task Process_WithThrowingHandlerOnLastAttempt_ShouldDeadLetter()
-    {
-        using var h = new Harness();
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation",
-            (e, ctx, sp, ct) => throw new InvalidOperationException("still down")).WithMaxAttempts(3));
-        DeliveryQueueItem reserved = await h.Seed((h.Free() with { Attempts = 2 }).Reserve(Host1));
-
-        await processor.ProcessAsync(reserved, CancellationToken.None);
-
-        Assert.That(await h.Queue(), Is.Empty);
-        DeadLetter row = (await h.DeadLetters()).Single();
-        Assert.That((row.Id, row.Attempts, row.Error), Is.EqualTo((reserved.Id, 3, "System.InvalidOperationException: still down")));
-    }
-
-    [Test]
-    public async Task Process_PastMaxAttempts_ShouldDeadLetterWithoutRunning()
-    {
-        using var h = new Harness();
-        var invoked = false;
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) =>
+        var time = new FakeTimeProvider(Start);
+        var attempts = new ConcurrentQueue<(int Attempt, DateTimeOffset At)>();
+        await using var node = new Node(time, DefaultSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, ctx, _, _) =>
         {
-            invoked = true;
-            return Task.CompletedTask;
+            attempts.Enqueue((ctx.Attempt, time.GetUtcNow()));
+            throw new InvalidOperationException("mail server down");
         }).WithMaxAttempts(3));
-        // Three earlier hand-overs never reported back: the hosts died mid-run and the rows were freed each time.
-        DeliveryQueueItem reserved = await h.Seed((h.Free() with { Attempts = 3 }).Reserve(Host1));
+        await node.StartAsync();
 
-        await processor.ProcessAsync(reserved, CancellationToken.None);
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
+        await AdvanceUntilAsync(time, node.Options.SweepInterval, async () => (await node.DeadLettersAsync()).Count == 1);
 
-        DeadLetter row = (await h.DeadLetters()).Single();
-        Assert.That(invoked, Is.False);
-        Assert.That(row.Error, Is.EqualTo("System.InvalidOperationException: Attempt 4 is past the limit of 3."));
+        (int Attempt, DateTimeOffset At)[] ran = attempts.ToArray();
+        IReadOnlyList<DeadLetter> deadLetters = await node.DeadLettersAsync();
+        Assert.That(ran.Select(a => a.Attempt), Is.EqualTo([1, 2, 3]));
+        Assert.That(ran[1].At, Is.GreaterThanOrEqualTo(ran[0].At.AddMinutes(1)));
+        Assert.That(ran[2].At, Is.GreaterThanOrEqualTo(ran[1].At.AddMinutes(2)));
+        Assert.That(deadLetters.Select(d => (d.EventId, d.Subscription, d.Attempts, d.Error)),
+            Is.EqualTo([(envelope.Id, Confirmation, 3, "System.InvalidOperationException: mail server down")]));
+        Assert.That(deadLetters[0].FailedAt, Is.GreaterThanOrEqualTo(ran[2].At));
+        Assert.That(await node.QueueAsync(), Is.Empty);
+        Assert.That(await node.HistoryAsync(), Is.Empty);
     }
 
     [Test]
-    public async Task Process_WithUnknownSubscription_ShouldDeadLetter()
+    public async Task Sweep_WithDeliveryOfANodeWithoutHeartbeat_ShouldRemoveTheNodeAndRunTheDelivery()
     {
-        using var h = new Harness();
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(_ => { });
-
-        await processor.ProcessAsync(await h.Seed(), CancellationToken.None);
-
-        DeadLetter row = (await h.DeadLetters()).Single();
-        Assert.That(row.Error, Does.Contain("No subscription named 'send-confirmation'"));
-    }
-
-    [Test]
-    public async Task Process_WhenAnotherHostOwnsTheRow_ShouldNotRecordTheOutcome()
-    {
-        using var h = new Harness();
-        var invoked = false;
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) =>
+        var attempts = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, ctx, _, _) =>
         {
-            invoked = true;
+            attempts.Enqueue(ctx.Attempt);
             return Task.CompletedTask;
         }));
-        DeliveryQueueItem theirs = await h.Seed(h.Free().Reserve(Host2));
+        await node.SeedAsync(new DeliveryNode { Id = OtherNode, LastSeen = DateTimeOffset.UtcNow.AddDays(-2) });
+        EventEnvelope envelope = await node.SeedAsync(new OrderPlaced(42), lockedBy: OtherNode);
 
-        bool processed = await processor.ProcessAsync(theirs with { LockedBy = Host1 }, CancellationToken.None);
+        await node.StartAsync();
 
-        Assert.That((processed, invoked), Is.EqualTo((false, true)), "at least once: the handler ran, the row says another host owns the outcome");
-        Assert.That((await h.Queue()).Single(), Is.EqualTo(theirs));
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(attempts, Is.EqualTo([2]));
+        Assert.That((await node.HistoryAsync()).Select(h => (h.EventId, h.Attempts)), Is.EqualTo([(envelope.Id, 2)]));
+        Assert.That(await node.QueueAsync(), Is.Empty);
+        Assert.That((await node.NodesAsync()).Select(n => n.Id), Is.EqualTo([NodeId.Current]));
     }
 
     [Test]
-    public async Task Process_WithStaleCopyOfARowWrittenSince_ShouldNotRecordTheOutcome()
+    public async Task Sweep_WithDeliveryOfAnUnknownNode_ShouldRunIt()
     {
-        using var h = new Harness();
-        var invoked = 0;
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) =>
+        var attempts = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, ctx, _, _) =>
         {
-            invoked++;
+            attempts.Enqueue(ctx.Attempt);
             return Task.CompletedTask;
         }));
-        // Another worker of this host ran the row and deferred it; the channel still holds the older copy.
-        DeliveryQueueItem reserved = h.Free().Reserve(Host1);
-        DeliveryQueueItem deferred = await h.Seed(reserved.Defer(Now.AddMinutes(1)));
+        EventEnvelope envelope = await node.SeedAsync(new OrderPlaced(42), lockedBy: OtherNode);
 
-        bool processed = await processor.ProcessAsync(reserved with { Event = h.Envelope }, CancellationToken.None);
+        await node.StartAsync();
 
-        Assert.That((processed, invoked), Is.EqualTo((false, 1)));
-        Assert.That((await h.Queue()).Single(), Is.EqualTo(deferred));
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(attempts, Is.EqualTo([2]));
+        Assert.That((await node.HistoryAsync()).Select(h => (h.EventId, h.Attempts)), Is.EqualTo([(envelope.Id, 2)]));
+        Assert.That(await node.QueueAsync(), Is.Empty);
     }
 
     [Test]
-    public async Task Process_WhenHandlerExceedsMaxDuration_ShouldCancelItAndRetryWithTimeout()
+    public async Task Sweep_WithDeliveryOfALiveOtherNode_ShouldLeaveIt()
     {
-        using var h = new Harness();
-        h.Time.UseSystemTimers = true;
-        var cancelled = new TaskCompletionSource();
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation",
-            async (e, ctx, sp, ct) =>
-            {
-                try
-                {
-                    await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    cancelled.TrySetResult();
-                    throw;
-                }
-            }).WithMaxDuration(TimeSpan.FromMilliseconds(50)));
-        DeliveryQueueItem reserved = await h.Seed();
-
-        await processor.ProcessAsync(reserved, CancellationToken.None);
-        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
-
-        Assert.That(Harness.Unstamped((await h.Queue()).Single()), Is.EqualTo(Harness.Unstamped(reserved.Defer(Now + h.Options.Backoff(1)))));
-    }
-
-    [Test]
-    public async Task Process_WhenHandlerIgnoresCancellation_ShouldStillMoveOn()
-    {
-        using var h = new Harness();
-        h.Time.UseSystemTimers = true;
-        var release = new TaskCompletionSource();
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation",
-            (e, ctx, sp, ct) => release.Task).WithMaxDuration(TimeSpan.FromMilliseconds(50)));
-
-        Task<bool> processing = processor.ProcessAsync(await h.Seed(), CancellationToken.None);
-
-        Assert.That(await processing.WaitAsync(TimeSpan.FromSeconds(5)), Is.True);
-        Assert.That((await h.Queue()).Single().NotBefore, Is.EqualTo(Now + h.Options.Backoff(1)));
-        release.SetResult();
-    }
-
-    [Test]
-    public async Task Process_WhenTheRowWasTakenOverDuringTheRun_ShouldNotRecordTheOutcome()
-    {
-        using var h = new Harness();
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", async (e, ctx, sp, ct) =>
+        var handled = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (e, _, _, _) =>
         {
-            // This host was taken for dead meanwhile: its row was freed and another host took it.
-            await using ShopContext context = h.Db.CreateDbContext();
-            await context.DeliveryQueue
-                .Where(d => d.EventId == ctx.EventId && d.Subscription == "send-confirmation")
-                .ExecuteUpdateAsync(s => s.SetProperty(d => d.LockedBy, Host2).SetProperty(d => d.Version, d => d.Version + 2), ct);
-        }));
-
-        await processor.ProcessAsync(await h.Seed(), CancellationToken.None);
-
-        Assert.That((await h.Queue()).Single().LockedBy, Is.EqualTo(Host2));
-        Assert.That(await h.History(), Is.Empty);
-    }
-
-    [Test]
-    public async Task Process_WhenTheDatabaseIsUnavailable_ShouldKeepTheOutcomeAndWriteItWhenItAnswers()
-    {
-        using var h = new Harness();
-        h.Time.UseSystemTimers = true;
-        var invoked = 0;
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) =>
-        {
-            invoked++;
-            h.Db.Outage.Unavailable = true; // The database goes away while the handler runs; the outcome write has to wait for it.
+            handled.Enqueue(e.OrderId);
             return Task.CompletedTask;
         }));
-        processor.StoreRetryDelay = TimeSpan.FromMilliseconds(10);
-        DeliveryQueueItem reserved = await h.Seed();
+        await node.SeedAsync(new DeliveryNode { Id = OtherNode, LastSeen = DateTimeOffset.UtcNow });
+        EventEnvelope ofOtherNode = await node.SeedAsync(new OrderPlaced(1), lockedBy: OtherNode);
+        EventEnvelope free = await node.SeedAsync(new OrderPlaced(2), lockedBy: null);
 
-        Task<bool> processing = processor.ProcessAsync(reserved, CancellationToken.None);
-        await Task.Delay(50);
-        Assert.That((processing.IsCompleted, invoked), Is.EqualTo((false, 1)), "the outcome waits for the database");
+        await node.StartAsync();
 
-        h.Db.Outage.Unavailable = false;
-        Assert.That(await processing.WaitAsync(TimeSpan.FromSeconds(5)), Is.True);
-        Assert.That((await h.History()).Single().Id, Is.EqualTo(reserved.Id));
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(handled, Is.EqualTo([2]));
+        Assert.That((await node.HistoryAsync()).Select(h => h.EventId), Is.EqualTo([free.Id]));
+        Assert.That((await node.QueueAsync()).Select(d => (d.EventId, d.LockedBy, d.Attempts)), Is.EqualTo([(ofOtherNode.Id, (NodeId?)OtherNode, 1)]));
+        Assert.That((await node.NodesAsync()).Select(n => n.Id), Is.EquivalentTo([NodeId.Current, OtherNode]));
     }
 
     [Test]
-    public async Task Run_ShouldProcessDeliveriesPublishedOnTheChannel()
+    public async Task Sweep_WithDueRetryOfANodeThatIsGone_ShouldRunIt()
     {
-        using var h = new Harness();
-        h.Time.UseSystemTimers = true;
-        var handled = new TaskCompletionSource();
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) =>
+        var attempts = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, ctx, _, _) =>
         {
-            handled.TrySetResult();
+            attempts.Enqueue(ctx.Attempt);
             return Task.CompletedTask;
         }));
-        DeliveryQueueItem reserved = await h.Seed();
-        h.Db.Channel.Writer.TryWrite(reserved);
+        EventEnvelope envelope = await node.SeedAsync(new OrderPlaced(42), lockedBy: OtherNode, notBefore: DateTimeOffset.UtcNow.AddMinutes(-1));
 
-        await processor.StartAsync(CancellationToken.None);
-        await handled.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        List<DeliveryHistory> history = await Eventually(h.History, rows => rows.Count > 0);
-        await processor.StopAsync(CancellationToken.None);
+        await node.StartAsync();
 
-        Assert.That(history.Single().Id, Is.EqualTo(reserved.Id));
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(attempts, Is.EqualTo([2]));
+        Assert.That((await node.HistoryAsync()).Select(h => (h.EventId, h.Attempts)), Is.EqualTo([(envelope.Id, 2)]));
+        Assert.That(await node.QueueAsync(), Is.Empty);
     }
 
     [Test]
-    public async Task Sweep_ShouldPublishDueFreeAndOwnDeliveriesOldestFirstWithTheirEvent()
+    public async Task Sweep_WithRetryOfANodeThatIsGoneBeforeItsBackoffPassed_ShouldFreeItWithoutRunningIt()
     {
-        using var h = new Harness();
-        DeliveryQueueItem fresh = await h.Seed(h.Free());
-        DeliveryQueueItem freed = await h.Seed(Harness.AnotherEvent(), h.Free() with { Attempts = 1, NotBefore = Now.AddSeconds(-5) });
-        DeliveryQueueItem ownRetry = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(Host1).Defer(Now.AddSeconds(-10)));
-        DeliveryQueueItem ownLater = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(Host1).Defer(Now.AddMinutes(10)));
-        DeliveryQueueItem ownWithWorker = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(Host1));
-        DeliveryQueueItem theirRetry = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(Host2).Defer(Now.AddSeconds(-5)));
-        DeliveryQueueItem theirs = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(Host2));
-        DeliveryQueueItem notDue = await h.Seed(Harness.AnotherEvent(), h.Free() with { NotBefore = Now.AddMinutes(10) });
-
-        await h.BuildSweeper().SweepAsync(CancellationToken.None);
-
-        Assert.That(Harness.Unstamped(h.Db.Published()), Is.EqualTo(Harness.Unstamped([fresh.Reserve(Host1), ownRetry.Reserve(Host1), freed.Reserve(Host1)])));
-        Assert.That(Harness.Unstamped(await h.Row(ownRetry)), Is.EqualTo(Harness.Unstamped(ownRetry.Reserve(Host1))));
-        Assert.That(Harness.Unstamped(await h.Row(freed)), Is.EqualTo(Harness.Unstamped(freed.Reserve(Host1))));
-        Assert.That(Harness.Unstamped(await h.Row(fresh)), Is.EqualTo(Harness.Unstamped(fresh.Reserve(Host1))));
-        Assert.That(await h.Row(ownLater), Is.EqualTo(ownLater));
-        Assert.That(await h.Row(ownWithWorker), Is.EqualTo(ownWithWorker));
-        Assert.That(await h.Row(theirRetry), Is.EqualTo(theirRetry));
-        Assert.That(await h.Row(theirs), Is.EqualTo(theirs));
-        Assert.That(await h.Row(notDue), Is.EqualTo(notDue));
-    }
-
-    [Test]
-    public async Task Sweep_Twice_ShouldPublishAnOwnRetryOnce()
-    {
-        using var h = new Harness();
-        DeliveryQueueItem ownRetry = await h.Seed(h.Free().Reserve(Host1).Defer(Now.AddSeconds(-5)));
-
-        await h.BuildSweeper().SweepAsync(CancellationToken.None);
-        await h.BuildSweeper().SweepAsync(CancellationToken.None);
-
-        Assert.That(Harness.Unstamped(h.Db.Published()), Is.EqualTo(Harness.Unstamped([ownRetry.Reserve(Host1)])));
-    }
-
-    [Test]
-    public async Task Sweep_ShouldGiveARowToOneHostOnly()
-    {
-        using var h = new Harness();
-        DeliveryQueueItem free = await h.Seed(h.Free());
-
-        await h.BuildSweeper().SweepAsync(CancellationToken.None);
-        await h.BuildSweeper(Host2).SweepAsync(CancellationToken.None);
-
-        Assert.That(Harness.Unstamped(h.Db.Published()), Is.EqualTo(Harness.Unstamped([free.Reserve(Host1)])));
-        Assert.That((await h.Row(free)).LockedBy, Is.EqualTo(Host1));
-    }
-
-    [Test]
-    public async Task Sweep_WhenARowChangedSinceItWasRead_ShouldLeaveItAlone()
-    {
-        using var h = new Harness();
-        DeliveryQueueItem snapshot = await h.Seed(h.Free());
-        // Another host takes and defers the row between this host reading the page and claiming it.
-        DeliveryQueueItem deferred = snapshot.Reserve(Host2).Defer(Now.AddMinutes(1));
-        h.Db.AfterRead.Once = async () =>
+        var handled = new ConcurrentQueue<int>();
+        DateTimeOffset notBefore = DateTimeOffset.UtcNow.AddHours(1);
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (e, _, _, _) =>
         {
-            await using ShopContext context = h.Db.CreateDbContext();
-            context.DeliveryQueue.Update(deferred with { Event = null! });
-            await context.SaveChangesAsync();
+            handled.Enqueue(e.OrderId);
+            return Task.CompletedTask;
+        }));
+        EventEnvelope waiting = await node.SeedAsync(new OrderPlaced(1), lockedBy: OtherNode, notBefore: notBefore);
+        EventEnvelope free = await node.SeedAsync(new OrderPlaced(2), lockedBy: null);
+
+        await node.StartAsync();
+
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(handled, Is.EqualTo([2]));
+        Assert.That((await node.HistoryAsync()).Select(h => h.EventId), Is.EqualTo([free.Id]));
+        Assert.That((await node.QueueAsync()).Select(d => (d.EventId, d.LockedBy, d.Attempts, d.NotBefore)),
+            Is.EqualTo([(waiting.Id, (NodeId?)null, 1, (DateTimeOffset?)notBefore)]));
+    }
+
+    [Test]
+    public async Task Sweep_WithDeliveryClaimedByAnotherNodeSinceItWasRead_ShouldLeaveItAndKeepSweeping()
+    {
+        var handled = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (e, _, _, _) =>
+        {
+            handled.Enqueue(e.OrderId);
+            return Task.CompletedTask;
+        }));
+        await node.SeedAsync(new DeliveryNode { Id = OtherNode, LastSeen = DateTimeOffset.UtcNow });
+        EventEnvelope claimed = await node.SeedAsync(new OrderPlaced(1), lockedBy: NodeId.Current, notBefore: DateTimeOffset.UtcNow.AddMinutes(-1));
+        EventEnvelope free = await node.SeedAsync(new OrderPlaced(2), lockedBy: null);
+        node.Db.AfterRead.Once = async () =>
+        {
+            await using ShopContext context = node.Db.CreateSeedContext();
+            await context.DeliveryQueue.Where(d => d.EventId == claimed.Id).ExecuteUpdateAsync(setters => setters
+                .SetProperty(d => d.LockedBy, (NodeId?)OtherNode)
+                .SetProperty(d => d.Attempts, 2)
+                .SetProperty(d => d.NotBefore, (DateTimeOffset?)null));
         };
 
-        await h.BuildSweeper().SweepAsync(CancellationToken.None);
+        await node.StartAsync();
 
-        Assert.That(h.Db.Published(), Is.Empty);
-        Assert.That(await h.Row(snapshot), Is.EqualTo(deferred));
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(handled, Is.EqualTo([2]));
+        Assert.That((await node.HistoryAsync()).Select(h => h.EventId), Is.EqualTo([free.Id]));
+        Assert.That((await node.QueueAsync()).Select(d => (d.EventId, d.LockedBy, d.Attempts)), Is.EqualTo([(claimed.Id, (NodeId?)OtherNode, 2)]));
     }
 
     [Test]
-    public async Task Sweeper_ShouldKeepSweepingOnItsTimer()
+    public async Task Sweep_WithStaleDeliveryThisNodeNoLongerHolds_ShouldRunItWithoutCountingAnAttempt()
     {
-        using var h = new Harness();
-        h.Time.UseSystemTimers = true;
-        h.Options.SweepInterval = TimeSpan.FromMilliseconds(20);
-        DeliveryQueueSweeper<ShopContext> queueSweeper = h.BuildSweeper();
-
-        await queueSweeper.StartAsync(CancellationToken.None);
-        await Task.Delay(50); // The sweep at start found nothing; only a later sweep can find this one.
-        DeliveryQueueItem due = await h.Seed(h.Free());
-        DeliveryQueueItem published = await h.Db.Channel.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        await queueSweeper.StopAsync(CancellationToken.None);
-
-        Assert.That(Harness.Unstamped(published), Is.EqualTo(Harness.Unstamped(due.Reserve(Host1))));
-    }
-
-    [Test]
-    public async Task Sweep_ShouldPageUntilNothingIsLeftToClaim()
-    {
-        using var h = new Harness();
-
-        for (var i = 0; i < DeliveryQueueSweeper<ShopContext>.BatchSize * 2 + 1; i++)
+        var attempts = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, StaleAtOnce, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, ctx, _, _) =>
         {
-            await h.Seed(Harness.AnotherEvent(), h.Free());
+            attempts.Enqueue(ctx.Attempt);
+            return Task.CompletedTask;
+        }));
+        EventEnvelope envelope = await node.SeedAsync(new OrderPlaced(42), lockedBy: NodeId.Current);
+
+        await node.StartAsync();
+
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(attempts, Is.EqualTo([1]));
+        Assert.That((await node.HistoryAsync()).Select(h => (h.EventId, h.Attempts)), Is.EqualTo([(envelope.Id, 1)]));
+        Assert.That(await node.QueueAsync(), Is.Empty);
+    }
+
+    [Test]
+    public async Task Sweep_WithStaleDeliveryThisNodeStillHolds_ShouldNotRunItAgain()
+    {
+        var handled = new ConcurrentQueue<int>();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var node = new Node(TimeProvider.System, StaleAtOnce, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, async (e, _, _, ct) =>
+        {
+            handled.Enqueue(e.OrderId);
+
+            if (e.OrderId == 1)
+            {
+                await release.Task.WaitAsync(ct);
+            }
+        }));
+        await node.StartAsync();
+
+        EventEnvelope held = await node.PublishAsync(new OrderPlaced(1));
+        Assert.That(() => handled.Count, Eventually(Is.EqualTo(1)));
+        EventEnvelope free = await node.SeedAsync(new OrderPlaced(2), lockedBy: null);
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+
+        Assert.That(handled, Is.EqualTo([1, 2]));
+        Assert.That((await node.HistoryAsync()).Select(h => h.EventId), Is.EqualTo([free.Id]));
+        release.SetResult();
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(2)));
+        Assert.That(handled, Is.EqualTo([1, 2]));
+        Assert.That((await node.HistoryAsync()).Select(h => h.EventId), Is.EquivalentTo([held.Id, free.Id]));
+    }
+
+    [Test]
+    public async Task Sweep_WithDeliveryThisNodeNoLongerHoldsThatIsNotStaleYet_ShouldLeaveIt()
+    {
+        var handled = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (e, _, _, _) =>
+        {
+            handled.Enqueue(e.OrderId);
+            return Task.CompletedTask;
+        }));
+        EventEnvelope recent = await node.SeedAsync(new OrderPlaced(1), lockedBy: NodeId.Current);
+        EventEnvelope free = await node.SeedAsync(new OrderPlaced(2), lockedBy: null);
+
+        await node.StartAsync();
+
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(handled, Is.EqualTo([2]));
+        Assert.That((await node.HistoryAsync()).Select(h => h.EventId), Is.EqualTo([free.Id]));
+        Assert.That((await node.QueueAsync()).Select(d => (d.EventId, d.LockedBy, d.Attempts)), Is.EqualTo([(recent.Id, (NodeId?)NodeId.Current, 1)]));
+    }
+
+    [Test]
+    public async Task Sweep_WithMoreFreeDeliveriesThanOnePage_ShouldRunThemAll()
+    {
+        int[] orders = Enumerable.Range(1, (DeliveryQueueSweeper<ShopContext>.BatchSize * 2) + 2).ToArray();
+        var handled = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (e, _, _, _) =>
+        {
+            handled.Enqueue(e.OrderId);
+            return Task.CompletedTask;
+        }));
+
+        foreach (int order in orders)
+        {
+            await node.SeedAsync(new OrderPlaced(order), lockedBy: null);
         }
 
-        await h.BuildSweeper().SweepAsync(CancellationToken.None);
+        await node.StartAsync();
 
-        Assert.That(h.Db.Channel.Reader.Count, Is.EqualTo(DeliveryQueueSweeper<ShopContext>.BatchSize * 2 + 1));
-        Assert.That((await h.Queue()).All(r => r.LockedBy == Host1 && r.Attempts == 1), Is.True);
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(orders.Length)));
+        Assert.That(handled, Is.EquivalentTo(orders));
+        Assert.That(await node.QueueAsync(), Is.Empty);
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
     }
 
     [Test]
-    public async Task HeartbeatThenSweep_ShouldRecoverADeadHostsRetryWhenItIsDue()
+    public async Task Sweep_WithDeliveryForASubscriptionThisHostDoesNotHave_ShouldDeadLetterIt()
     {
-        using var h = new Harness();
-        h.Options.NodeTimeout = TimeSpan.FromMinutes(5);
-        var dead = new NodeId("dead");
-        await h.Seed(new DeliveryNode(dead, Now.AddMinutes(-10)));
-        DeliveryQueueItem retry = await h.Seed(h.Free().Reserve(dead).Defer(Now.AddMinutes(1)));
-
-        await h.BuildHeartbeat().StartAsync(CancellationToken.None);
-        await h.BuildSweeper().SweepAsync(CancellationToken.None);
-        Assert.That(h.Db.Published(), Is.Empty);
-        Assert.That(Harness.Unstamped(await h.Row(retry)), Is.EqualTo(Harness.Unstamped(retry.FreeLock())));
-
-        h.Time.Advance(TimeSpan.FromMinutes(1));
-        await h.BuildSweeper().SweepAsync(CancellationToken.None);
-
-        Assert.That(Harness.Unstamped(h.Db.Published()), Is.EqualTo(Harness.Unstamped([retry.FreeLock().Reserve(Host1)])));
-    }
-
-    [Test]
-    public async Task HeartbeatStart_ShouldWriteTheHostFreeRowsOfStaleAndUnknownHostsAndForgetThem()
-    {
-        using var h = new Harness();
-        h.Options.NodeTimeout = TimeSpan.FromMinutes(5);
-        var alive = new NodeId("alive");
-        var stale = new NodeId("stale");
-        var unknown = new NodeId("unknown");
-        await h.Seed(new DeliveryNode(alive, Now.AddMinutes(-1)), new DeliveryNode(stale, Now.AddMinutes(-10)));
-        DeliveryQueueItem ofAlive = await h.Seed(h.Free().Reserve(alive));
-        DeliveryQueueItem ofStale = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(stale));
-        DeliveryQueueItem ofUnknown = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(unknown));
-        DeliveryQueueItem free = await h.Seed(Harness.AnotherEvent(), h.Free());
-
-        await h.BuildHeartbeat().StartAsync(CancellationToken.None);
-
-        Assert.That(await h.Row(ofAlive), Is.EqualTo(ofAlive));
-        Assert.That(Harness.Unstamped(await h.Row(ofStale)), Is.EqualTo(Harness.Unstamped(ofStale.FreeLock())), "freed, the attempt it was handed out for still counts");
-        Assert.That((await h.Row(ofUnknown)).LockedBy, Is.Null, "an owner without a heartbeat row is as dead as a stale one");
-        Assert.That(await h.Row(free), Is.EqualTo(free));
-        Assert.That(await h.Hosts(), Is.EqualTo([new DeliveryNode(alive, Now.AddMinutes(-1)), new DeliveryNode(Host1, Now)]));
-    }
-
-    [Test]
-    public async Task Heartbeat_ShouldUpdateTheHostOnEveryBeat()
-    {
-        using var h = new Harness();
-        h.Time.UseSystemTimers = true;
-        h.Options.NodeTimeout = TimeSpan.FromMilliseconds(60); // Beats every 10 ms.
-        NodeHeartbeatService<ShopContext> heartbeat = h.BuildHeartbeat();
-
-        await heartbeat.StartAsync(CancellationToken.None);
-        Assert.That(await h.Hosts(), Is.EqualTo([new DeliveryNode(Host1, Now)]), "written before anything else starts");
-
-        // host-2 died with a delivery at a worker; its heartbeat is two minutes old, so only a later beat can free it.
-        DeliveryQueueItem dead = await h.Seed(h.Free().Reserve(Host2));
-        await h.Seed(new DeliveryNode(Host2, Now.AddMinutes(-2)));
-
-        DeliveryQueueItem freed = await Eventually(() => h.Row(dead), row => row.LockedBy is null);
-
-        Assert.That(Harness.Unstamped(freed), Is.EqualTo(Harness.Unstamped(dead.FreeLock())));
-        Assert.That((await h.Hosts()).Select(x => x.Id), Is.EqualTo([Host1]));
-
-        await heartbeat.StopAsync(CancellationToken.None);
-        Assert.That(await h.Hosts(), Is.Empty);
-    }
-
-    [Test]
-    public async Task HeartbeatStop_ShouldReleaseTheRowsThisHostOwnsAndForgetTheHost()
-    {
-        using var h = new Harness();
-        await h.Seed(new DeliveryNode(Host2, Now));
-        DeliveryQueueItem withWorker = await h.Seed(h.Free().Reserve(Host1));
-        DeliveryQueueItem retry = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(Host1).Defer(Now.AddMinutes(1)));
-        DeliveryQueueItem other = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(Host2));
-        NodeHeartbeatService<ShopContext> heartbeat = h.BuildHeartbeat();
-
-        await heartbeat.StartAsync(CancellationToken.None);
-        await heartbeat.StopAsync(CancellationToken.None);
-
-        Assert.That(Harness.Unstamped(await h.Row(withWorker)), Is.EqualTo(Harness.Unstamped(withWorker.FreeLock())));
-        Assert.That(Harness.Unstamped(await h.Row(retry)), Is.EqualTo(Harness.Unstamped(retry.FreeLock())), "a retry keeps its time, any host may run it then");
-        Assert.That(await h.Row(other), Is.EqualTo(other));
-        Assert.That((await h.Hosts()).Select(x => x.Id), Is.EqualTo([Host2]));
-    }
-
-    [Test]
-    public async Task HeartbeatStop_WhileAHandlerIsRunning_ShouldStopTheProcessorFirstAndFreeItsRow()
-    {
-        using var h = new Harness();
-        h.Time.UseSystemTimers = true;
-        var started = new TaskCompletionSource();
-        DeliveryQueueProcessor<ShopContext> processor = h.Build(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", async (e, ctx, sp, ct) =>
+        var handled = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (e, _, _, _) =>
         {
-            started.SetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            handled.Enqueue(e.OrderId);
+            return Task.CompletedTask;
         }));
-        h.Db.Channel.Writer.TryWrite(await h.Seed());
-        DeliveryQueueItem queued = await h.Seed(Harness.AnotherEvent(), h.Free().Reserve(Host1));
+        EventEnvelope envelope = await node.SeedAsync(new OrderPlaced(42), lockedBy: null, subscription: "removed");
 
-        NodeHeartbeatService<ShopContext> heartbeat = h.BuildHeartbeat();
-        await heartbeat.StartAsync(CancellationToken.None);
-        await processor.StartAsync(CancellationToken.None);
-        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        await processor.StopAsync(CancellationToken.None);
-        await heartbeat.StopAsync(CancellationToken.None);
+        await node.StartAsync();
 
-        Assert.That((await h.Queue()).Select(r => (r.EventId, r.LockedBy, r.Attempts)), Is.EquivalentTo(new[]
-        {
-            (h.Envelope.Id, (NodeId?)null, 1),
-            (queued.EventId, (NodeId?)null, 1),
-        }));
-        Assert.That(await h.Hosts(), Is.Empty);
+        Assert.That(node.DeadLettersAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That((await node.DeadLettersAsync()).Select(d => (d.EventId, d.Subscription, d.Attempts, d.Error)),
+            Is.EqualTo([(envelope.Id, "removed", 2, "No subscription named 'removed' is registered on this host.")]));
+        Assert.That(handled, Is.Empty);
+        Assert.That(await node.QueueAsync(), Is.Empty);
+        Assert.That(await node.HistoryAsync(), Is.Empty);
     }
 
-    /// <summary>Polls until the background service got there, or five seconds passed; returns the last reading.</summary>
-    private static async Task<T> Eventually<T>(Func<Task<T>> read, Func<T, bool> done)
+    [Test]
+    public async Task Sweep_WithDeliveryThatUsedAllItsAttempts_ShouldDeadLetterItWithoutRunningIt()
     {
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        T value = await read();
-
-        while (!done(value) && DateTime.UtcNow < deadline)
+        var handled = new ConcurrentQueue<int>();
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (e, _, _, _) =>
         {
-            await Task.Delay(10);
-            value = await read();
+            handled.Enqueue(e.OrderId);
+            return Task.CompletedTask;
+        }).WithMaxAttempts(3));
+        EventEnvelope envelope = await node.SeedAsync(new OrderPlaced(42), lockedBy: null, attempts: 3);
+
+        await node.StartAsync();
+
+        Assert.That(node.DeadLettersAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That((await node.DeadLettersAsync()).Select(d => (d.EventId, d.Subscription, d.Attempts, d.Error)),
+            Is.EqualTo([(envelope.Id, Confirmation, 4, "Attempt 4 is past the limit of 3.")]));
+        Assert.That(handled, Is.Empty);
+        Assert.That(await node.QueueAsync(), Is.Empty);
+        Assert.That(await node.HistoryAsync(), Is.Empty);
+    }
+
+    [Test]
+    public async Task RetryDeadLetter_WithDeadLetter_ShouldRunTheDeliveryAgain()
+    {
+        int calls = 0;
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation,
+            (_, _, _, _) => Interlocked.Increment(ref calls) == 1 ? throw new InvalidOperationException("mail server down") : Task.CompletedTask).WithMaxAttempts(1));
+        await node.StartAsync();
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
+        Assert.That(node.DeadLettersAsync, Eventually(Has.Count.EqualTo(1)));
+
+        await using (ShopContext context = node.Db.CreateContext())
+        {
+            DeadLetter deadLetter = await context.DeadLetters.Include(d => d.Event).SingleAsync();
+            await context.RetryDeadLetterAsync(deadLetter, CancellationToken.None);
         }
 
-        return value;
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That(calls, Is.EqualTo(2));
+        Assert.That((await node.HistoryAsync()).Select(h => (h.EventId, h.Subscription, h.Attempts)), Is.EqualTo([(envelope.Id, Confirmation, 1)]));
+        Assert.That(await node.QueueAsync(), Is.Empty);
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
     }
 
-    /// <summary>Fixed clock for deterministic timestamps; timers run on the system clock when a test needs real waiting.</summary>
-    private sealed class FixedTime(DateTimeOffset now) : TimeProvider
+    [Test]
+    public async Task Start_ShouldRegisterThisNode()
     {
-        public bool UseSystemTimers { get; set; }
+        await using var node = new Node(TimeProvider.System, ShortSweeps, _ => { });
+        DateTimeOffset before = DateTimeOffset.UtcNow;
 
-        public override DateTimeOffset GetUtcNow() => now;
+        await node.StartAsync();
 
-        public void Advance(TimeSpan by) => now += by;
+        IReadOnlyList<DeliveryNode> nodes = await node.NodesAsync();
+        Assert.That(nodes.Select(n => n.Id), Is.EqualTo([NodeId.Current]));
+        Assert.That(nodes[0].LastSeen, Is.InRange(before, DateTimeOffset.UtcNow));
+    }
 
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
-            UseSystemTimers ? System.CreateTimer(callback, state, dueTime, period) : System.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+    [Test]
+    public async Task Heartbeat_WithRunningNode_ShouldKeepUpdatingLastSeen()
+    {
+        await using var node = new Node(TimeProvider.System, ShortHeartbeats, _ => { });
+        await node.StartAsync();
+        DateTimeOffset first = (await node.NodesAsync()).Single().LastSeen;
+
+        Assert.That(async () => (await node.NodesAsync()).Single().LastSeen, Eventually(Is.GreaterThan(first)));
+    }
+
+    [Test]
+    public async Task Heartbeat_WithNodeRemovedByAnotherNode_ShouldRegisterItAgain()
+    {
+        await using var node = new Node(TimeProvider.System, ShortHeartbeats, _ => { });
+        await node.StartAsync();
+
+        await using (ShopContext context = node.Db.CreateSeedContext())
+        {
+            await context.DeliveryNodes.ExecuteDeleteAsync();
+        }
+
+        Assert.That(async () => (await node.NodesAsync()).Select(n => n.Id), Eventually(Is.EqualTo(new[] { NodeId.Current })));
+    }
+
+    [Test]
+    public async Task Sweep_WithDatabaseUnavailable_ShouldSweepAgainOnceItIsBack()
+    {
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, _, _, _) => Task.CompletedTask));
+        await node.StartAsync();
+
+        node.Db.Outage.Unavailable = true;
+        Assert.That(() => node.Db.Outage.Failed, Eventually(Is.GreaterThan(0)));
+        node.Db.Outage.Unavailable = false;
+        EventEnvelope envelope = await node.SeedAsync(new OrderPlaced(42), lockedBy: null);
+
+        Assert.That(node.HistoryAsync, Eventually(Has.Count.EqualTo(1)));
+        Assert.That((await node.HistoryAsync()).Select(h => (h.EventId, h.Attempts)), Is.EqualTo([(envelope.Id, 2)]));
+        Assert.That(await node.QueueAsync(), Is.Empty);
+    }
+
+    [Test]
+    public async Task Heartbeat_WithDatabaseUnavailable_ShouldBeatAgainOnceItIsBack()
+    {
+        await using var node = new Node(TimeProvider.System, ShortHeartbeats, _ => { });
+        await node.StartAsync();
+
+        node.Db.Outage.Unavailable = true;
+        Assert.That(() => node.Db.Outage.Failed, Eventually(Is.GreaterThan(0)));
+        node.Db.Outage.Unavailable = false;
+        DateTimeOffset back = DateTimeOffset.UtcNow;
+
+        Assert.That(async () => (await node.NodesAsync()).Single().LastSeen, Eventually(Is.GreaterThan(back)));
+    }
+
+    [Test]
+    public async Task Stop_WithDeliveryWaitingForItsRetry_ShouldReleaseItAndRemoveTheNode()
+    {
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation,
+            (_, _, _, _) => throw new InvalidOperationException("mail server down")));
+        await node.StartAsync();
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
+        Assert.That(node.QueueAsync, Eventually(Has.One.Matches<DeliveryQueueItem>(d => d.NotBefore != null)));
+        DateTimeOffset? notBefore = (await node.QueueAsync()).Single().NotBefore;
+
+        await node.StopAsync();
+
+        Assert.That((await node.QueueAsync()).Select(d => (d.EventId, d.LockedBy, d.Attempts, d.NotBefore)),
+            Is.EqualTo([(envelope.Id, (NodeId?)null, 1, notBefore)]));
+        Assert.That(await node.NodesAsync(), Is.Empty);
+    }
+
+    [Test]
+    public async Task Stop_WithHandlerStillRunning_ShouldCancelItAndReleaseTheDelivery()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var node = new Node(TimeProvider.System, ShortSweeps, b => SubscriptionServices.Register<OrderPlaced>(b, Confirmation, (_, _, _, ct) =>
+        {
+            started.TrySetResult();
+            return Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }));
+        await node.StartAsync();
+        EventEnvelope envelope = await node.PublishAsync(new OrderPlaced(42));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(PatienceInSeconds));
+
+        await node.StopAsync();
+
+        Assert.That((await node.QueueAsync()).Select(d => (d.EventId, d.LockedBy, d.Attempts, d.NotBefore)),
+            Is.EqualTo([(envelope.Id, (NodeId?)null, 1, (DateTimeOffset?)null)]));
+        Assert.That(await node.HistoryAsync(), Is.Empty);
+        Assert.That(await node.DeadLettersAsync(), Is.Empty);
+        Assert.That(await node.NodesAsync(), Is.Empty);
+    }
+
+    private static void ShortSweeps(PlugboardEventsOptions options)
+    {
+        options.SweepInterval = TimeSpan.FromMilliseconds(20);
+        options.NodeTimeout = TimeSpan.FromDays(1);
+    }
+
+    private static void StaleAtOnce(PlugboardEventsOptions options)
+    {
+        ShortSweeps(options);
+        options.StaleDeliveryTimeout = TimeSpan.FromMilliseconds(1);
+    }
+
+    private static void ShortHeartbeats(PlugboardEventsOptions options) => options.NodeTimeout = TimeSpan.FromMilliseconds(300);
+
+    private static void DefaultSweeps(PlugboardEventsOptions options) => options.NodeTimeout = TimeSpan.FromDays(1);
+
+    private static DelayedConstraint Eventually(Constraint constraint) =>
+        constraint.After(PatienceInSeconds).Seconds.PollEvery(PollEveryMilliseconds).MilliSeconds;
+
+    private static async Task AdvanceUntilAsync(FakeTimeProvider time, TimeSpan step, Func<Task<bool>> reached)
+    {
+        int steps = (PatienceInSeconds * 1000) / PollEveryMilliseconds;
+
+        for (int taken = 0; taken < steps; taken++)
+        {
+            if (await reached())
+            {
+                return;
+            }
+
+            time.Advance(step);
+            await Task.Delay(PollEveryMilliseconds);
+        }
+
+        Assert.Fail($"Not reached after advancing the clock {steps} times by {step}.");
+    }
+
+    private sealed class Node(TimeProvider time, Action<PlugboardEventsOptions> configure, Action<SubscriptionBuilder> subscribe) : IAsyncDisposable
+    {
+        private bool _running;
+
+        public SqliteFixture Db { get; } = new(subscribe, configure, time);
+
+        public PlugboardEventsOptions Options => Db.Options;
+
+        public async Task StartAsync()
+        {
+            _running = true;
+
+            foreach (IHostedService service in Db.HostedServices)
+            {
+                await service.StartAsync(CancellationToken.None);
+            }
+        }
+
+        public async Task StopAsync()
+        {
+            _running = false;
+
+            foreach (IHostedService service in Db.HostedServices.Reverse())
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+
+        public async Task<EventEnvelope> PublishAsync<TEvent>(TEvent integrationEvent)
+        {
+            await using ShopContext context = Db.CreateContext();
+            context.Publish(integrationEvent);
+            await context.SaveChangesAsync();
+            return context.Events.Local.Single();
+        }
+
+        public async Task<EventEnvelope> SeedAsync<TEvent>(TEvent integrationEvent, NodeId? lockedBy, int attempts = 1, DateTimeOffset? notBefore = null,
+            string subscription = Confirmation)
+        {
+            var envelope = EventEnvelope.Create(integrationEvent);
+            var delivery = DeliveryQueueItem.Create(envelope, subscription, lockedBy ?? NodeId.Current, DateTimeOffset.UtcNow);
+            await using ShopContext context = Db.CreateSeedContext();
+            context.DeliveryQueue.Add(delivery);
+            await context.SaveChangesAsync();
+            await context.DeliveryQueue.Where(d => d.Id == delivery.Id).ExecuteUpdateAsync(setters => setters
+                .SetProperty(d => d.LockedBy, lockedBy)
+                .SetProperty(d => d.Attempts, attempts)
+                .SetProperty(d => d.NotBefore, notBefore));
+            return envelope;
+        }
+
+        public async Task SeedAsync(DeliveryNode deliveryNode)
+        {
+            await using ShopContext context = Db.CreateSeedContext();
+            context.DeliveryNodes.Add(deliveryNode);
+            await context.SaveChangesAsync();
+        }
+
+        public async Task<IReadOnlyList<DeliveryQueueItem>> QueueAsync()
+        {
+            await using ShopContext context = Db.CreateSeedContext();
+            return await context.DeliveryQueue.AsNoTracking().Include(d => d.Event).OrderBy(d => d.Id).ToListAsync();
+        }
+
+        public async Task<IReadOnlyList<DeliveryHistory>> HistoryAsync()
+        {
+            await using ShopContext context = Db.CreateSeedContext();
+            return await context.DeliveryHistory.AsNoTracking().Include(h => h.Event).OrderBy(h => h.Id).ToListAsync();
+        }
+
+        public async Task<IReadOnlyList<DeadLetter>> DeadLettersAsync()
+        {
+            await using ShopContext context = Db.CreateSeedContext();
+            return await context.DeadLetters.AsNoTracking().Include(d => d.Event).OrderBy(d => d.Id).ToListAsync();
+        }
+
+        public async Task<IReadOnlyList<DeliveryNode>> NodesAsync()
+        {
+            await using ShopContext context = Db.CreateSeedContext();
+            return await context.DeliveryNodes.AsNoTracking().ToListAsync();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_running)
+            {
+                await StopAsync();
+            }
+
+            foreach (BackgroundService service in Db.HostedServices.OfType<BackgroundService>())
+            {
+                if (service.ExecuteTask is { IsFaulted: true } failed)
+                {
+                    await failed;
+                }
+            }
+
+            Db.Dispose();
+        }
     }
 }

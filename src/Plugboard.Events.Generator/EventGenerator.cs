@@ -122,7 +122,7 @@ public sealed class EventGenerator : IIncrementalGenerator
     }
 
     /// <param name="SubscribeMethods">Fully qualified [Subscribe] methods.</param>
-    /// <param name="EventContexts">Fully qualified types implementing IEventContext.</param>
+    /// <param name="EventContexts">Fully qualified types implementing IPublishingContext.</param>
     private sealed record RegistrationModel(EquatableArray<string> SubscribeMethods, EquatableArray<string> EventContexts, string RootNamespace);
 
     /// <param name="Version">Interceptable location version, as the compiler wants it in [InterceptsLocation].</param>

@@ -10,7 +10,7 @@ public static class {{ module }}EventsExtensions
 {
     extension(IServiceCollection services)
     {
-        /// <summary>Registers every IEventContext and subscribes every handler declared in this assembly.</summary>
+        /// <summary>Registers every IPublishingContext and subscribes every handler declared in this assembly.</summary>
         public IServiceCollection Add{{ module }}Events()
         {
             {{- for context in event_contexts }}

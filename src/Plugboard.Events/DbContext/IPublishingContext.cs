@@ -12,4 +12,6 @@ public interface IPublishingContext
 
     /// <summary>Event deliveries that </summary>
     DbSet<DeliveryQueueItem> Deliveries { get; }
+
+    EventOutbox Outbox { get; }
 }
