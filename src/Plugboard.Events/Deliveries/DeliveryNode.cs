@@ -36,7 +36,8 @@ internal sealed class DeliveryNodeConfiguration : IEntityTypeConfiguration<Deliv
     public void Configure(EntityTypeBuilder<DeliveryNode> builder)
     {
         builder.ToTable(EventTables.Nodes);
-        builder.HasKey(x => x.Id);
-        builder.Property(x => x.Id).HasConversion(NodeId.Converter).HasMaxLength(200);
+        builder.HasKey(node => node.Id);
+        builder.Property(node => node.Id).HasConversion(NodeId.Converter).HasMaxLength(200);
+        builder.Property(node => node.LastSeen);
     }
 }

@@ -74,7 +74,7 @@ public sealed class EventGenerator : IIncrementalGenerator
             _ => throw new InvalidOperationException($"Unknown handler parameter '{extra.Kind}'"),
         });
         string delegateType = "global::System.Func<"
-            + string.Join(", ", handler.Parameters.Select(static p => p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)))
+            + string.Join(", ", handler.Parameters.Select(static parameter => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)))
             + ", " + handler.ReturnType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) + ">";
         string typedCall = $"typed({string.Join(", ", ["e", .. arguments])})";
 
@@ -89,8 +89,8 @@ public sealed class EventGenerator : IIncrementalGenerator
 
     private static void EmitRegistration(SourceProductionContext context, RegistrationModel model)
     {
-        var methods = model.SubscribeMethods.Distinct().OrderBy(static m => m, StringComparer.Ordinal).ToList();
-        var contexts = model.EventContexts.Distinct().OrderBy(static c => c, StringComparer.Ordinal).ToList();
+        var methods = model.SubscribeMethods.Distinct().OrderBy(static method => method, StringComparer.Ordinal).ToList();
+        var contexts = model.EventContexts.Distinct().OrderBy(static eventContext => eventContext, StringComparer.Ordinal).ToList();
 
         if (methods.Count == 0 && contexts.Count == 0)
         {
@@ -108,7 +108,7 @@ public sealed class EventGenerator : IIncrementalGenerator
     {
         var ordered = interceptors
             .Distinct()
-            .OrderBy(static i => i.Data, StringComparer.Ordinal)
+            .OrderBy(static interceptor => interceptor.Data, StringComparer.Ordinal)
             .Select((interceptor, index) => new { Index = index, interceptor.Version, interceptor.Data, interceptor.Method, interceptor.DelegateType, interceptor.Register, interceptor.Call })
             .ToList();
 

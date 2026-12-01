@@ -19,7 +19,7 @@ internal static class EventContracts
         !type.IsGenericType && (type.IsStatic || !type.IsAbstract);
 
     public static AttributeData? GetAttribute(ISymbol symbol, string attributeMetadataName) =>
-        symbol.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == attributeMetadataName);
+        symbol.GetAttributes().FirstOrDefault(attribute => attribute.AttributeClass?.ToDisplayString() == attributeMetadataName);
 
     /// <summary>The name given by <c>[Event("name")]</c>, or null when the type is not marked.</summary>
     public static string? GetEventName(INamedTypeSymbol type) =>
@@ -32,7 +32,7 @@ internal static class EventContracts
     /// <summary>A context to register: a concrete, non-generic class implementing <c>IPublishingContext</c>.</summary>
     public static bool IsEventContext(INamedTypeSymbol type) =>
         type is { TypeKind: TypeKind.Class, IsAbstract: false, IsGenericType: false }
-        && type.AllInterfaces.Any(static i => i.ToDisplayString() == EventContextInterfaceName);
+        && type.AllInterfaces.Any(static interfaceType => interfaceType.ToDisplayString() == EventContextInterfaceName);
 
     /// <summary>A <c>[Subscribe]</c> method: <c>static void</c>, public or internal, non-generic, one SubscriptionBuilder parameter.</summary>
     public static bool IsValidSubscribeMethod(IMethodSymbol method) =>
@@ -92,7 +92,7 @@ internal static class EventContracts
         {
             HandlerParameter? extra = DescribeExtra(parameter.Type);
 
-            if (extra is null || (extra.Kind != ExtraKind.Service && extras.Any(e => e.Kind == extra.Kind)))
+            if (extra is null || (extra.Kind != ExtraKind.Service && extras.Any(existing => existing.Kind == extra.Kind)))
             {
                 return null;
             }

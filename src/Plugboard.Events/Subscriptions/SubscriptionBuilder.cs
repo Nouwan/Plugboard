@@ -14,7 +14,7 @@ public static class SubscriptionServiceCollectionExtensions
 
         foreach (Subscription subscription in builder.Build())
         {
-            bool taken = services.Any(d => d.ImplementationInstance is Subscription existing
+            bool taken = services.Any(descriptor => descriptor.ImplementationInstance is Subscription existing
                 && string.Equals(existing.Name, subscription.Name, StringComparison.Ordinal));
 
             if (taken)
@@ -44,9 +44,9 @@ public sealed class SubscriptionBuilder
     internal IReadOnlyList<Subscription> Build()
     {
         IEnumerable<string> duplicates = _handlers
-            .GroupBy(h => h.Name, StringComparer.Ordinal)
-            .Where(g => g.Count() > 1)
-            .Select(g => g.Key);
+            .GroupBy(subscription => subscription.Name, StringComparer.Ordinal)
+            .Where(sameName => sameName.Count() > 1)
+            .Select(sameName => sameName.Key);
 
         return duplicates.FirstOrDefault() is { } duplicate
             ? throw new InvalidOperationException($"Event handler name '{duplicate}' is subscribed more than once; names are the delivery key and must be unique.")

@@ -65,11 +65,13 @@ internal sealed class DeliveryQueueItemConfiguration : IEntityTypeConfiguration<
         builder.ToTable(EventTables.DeliveryQueue);
         builder.HasKey(item => item.Id);
         builder.Property(item => item.Id).ValueGeneratedNever();
+        builder.Property(item => item.EventId);
         builder.Property(item => item.Subscription).HasMaxLength(200);
         builder.Property(item => item.LockedBy).HasConversion(NodeId.Converter).HasMaxLength(200).IsConcurrencyToken();
         builder.Property(item => item.Attempts).IsConcurrencyToken();
+        builder.Property(item => item.NotBefore);
         builder.Property(item => item.UpdatedAt).IsRequired();
-        builder.HasOne(item => item.Event).WithMany().HasForeignKey(x => x.EventId).OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne(item => item.Event).WithMany().HasForeignKey(item => item.EventId).OnDelete(DeleteBehavior.Restrict);
         builder.HasIndex(item => new { item.EventId, item.Subscription }).IsUnique();
         builder.HasIndex(item => new { item.LockedBy, item.NotBefore });
     }

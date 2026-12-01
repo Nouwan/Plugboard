@@ -27,8 +27,8 @@ internal sealed class SqliteFixture : IDisposable
         _services = new ServiceCollection()
             .AddLogging()
             .AddSingleton(clock)
-            .AddDbContextFactory<ShopContext>(o => o.UseSqlite(_database).AddInterceptors(Outage, AfterRead))
-            .AddDbContextFactory<BillingPublishingContext>(o => o.UseSqlite(_database))
+            .AddDbContextFactory<ShopContext>(options => options.UseSqlite(_database).AddInterceptors(Outage, AfterRead))
+            .AddDbContextFactory<BillingPublishingContext>(options => options.UseSqlite(_database))
             .AddPlugboardEvents<ShopContext>(configure)
             .AddEventContext<ShopContext>()
             .AddEventContext<BillingPublishingContext>()
@@ -88,7 +88,7 @@ internal sealed class ShopContext(DbContextOptions<ShopContext> options) : DbCon
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        modelBuilder.Entity<Order>().HasKey(o => o.Id);
+        modelBuilder.Entity<Order>().HasKey(order => order.Id);
         modelBuilder.StoreDateTimeOffsetAsNumber();
     }
 }
@@ -106,7 +106,7 @@ internal sealed class BillingPublishingContext(DbContextOptions<BillingPublishin
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        modelBuilder.Entity<Invoice>().HasKey(i => i.Id);
+        modelBuilder.Entity<Invoice>().HasKey(invoice => invoice.Id);
         modelBuilder.StoreDateTimeOffsetAsNumber();
     }
 }
@@ -152,7 +152,7 @@ internal static class NodeQueueExtensions
 
 internal static class SqliteModelExtensions
 {
-    private static readonly ValueConverter<DateTimeOffset, long> AsNumber = new(v => v.UtcTicks, v => new DateTimeOffset(v, TimeSpan.Zero));
+    private static readonly ValueConverter<DateTimeOffset, long> AsNumber = new(value => value.UtcTicks, ticks => new DateTimeOffset(ticks, TimeSpan.Zero));
 
     /// <summary>
     /// SQLite has no DateTimeOffset; stored as a UTC number so the store's comparisons translate and stamps round-trip
@@ -160,7 +160,7 @@ internal static class SqliteModelExtensions
     /// </summary>
     public static void StoreDateTimeOffsetAsNumber(this ModelBuilder modelBuilder)
     {
-        foreach (var property in modelBuilder.Model.GetEntityTypes().SelectMany(e => e.GetProperties()))
+        foreach (var property in modelBuilder.Model.GetEntityTypes().SelectMany(entityType => entityType.GetProperties()))
         {
             if (property.ClrType == typeof(DateTimeOffset) || property.ClrType == typeof(DateTimeOffset?))
             {

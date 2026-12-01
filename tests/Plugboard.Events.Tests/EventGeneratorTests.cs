@@ -337,13 +337,13 @@ internal sealed class EventGeneratorTests
         Assert.That(generatorDiagnostics, Is.Empty);
         // The source under test may be deliberately invalid (PB rules); generated code must compile without even a warning,
         // because consumers build with TreatWarningsAsErrors.
-        Diagnostic[] generated = [.. output.GetDiagnostics().Where(static d =>
-            d.Severity >= DiagnosticSeverity.Warning && d.Location.SourceTree?.FilePath.EndsWith(".g.cs", StringComparison.Ordinal) == true)];
+        Diagnostic[] generated = [.. output.GetDiagnostics().Where(static diagnostic =>
+            diagnostic.Severity >= DiagnosticSeverity.Warning && diagnostic.Location.SourceTree?.FilePath.EndsWith(".g.cs", StringComparison.Ordinal) == true)];
         Assert.That(generated, Is.Empty);
 
         GeneratorDriverRunResult result = driver.GetRunResult();
-        var files = result.Results.SelectMany(static r => r.GeneratedSources)
-            .ToDictionary(static s => s.HintName, static s => s.SourceText.ToString().ReplaceLineEndings("\n"), StringComparer.Ordinal);
+        var files = result.Results.SelectMany(static run => run.GeneratedSources)
+            .ToDictionary(static file => file.HintName, static file => file.SourceText.ToString().ReplaceLineEndings("\n"), StringComparer.Ordinal);
         return new GeneratorRun(files);
     }
 

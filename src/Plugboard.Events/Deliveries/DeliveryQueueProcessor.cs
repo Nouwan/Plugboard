@@ -21,7 +21,7 @@ internal sealed partial class DeliveryQueueProcessor<TContext>(
     private readonly PlugboardEventsOptions _options = options.Value;
 
     private readonly Dictionary<string, Subscription> _subscriptions =
-        subscriptions.ToDictionary(s => s.Name, StringComparer.Ordinal);
+        subscriptions.ToDictionary(subscription => subscription.Name, StringComparer.Ordinal);
 
     private Task[] CreateAndStartWorkers(int workerCount, CancellationToken ct)
         => Enumerable.Range(0, workerCount)

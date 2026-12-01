@@ -40,9 +40,11 @@ internal sealed class DeliveryHistoryConfiguration : IEntityTypeConfiguration<De
         builder.ToTable(EventTables.DeliveryHistory);
         builder.HasKey(history => history.Id);
         builder.Property(history => history.Id).ValueGeneratedNever();
+        builder.Property(history => history.EventId);
         builder.Property(history => history.Subscription).HasMaxLength(200);
         builder.Property(history => history.Attempts);
-        builder.HasOne(history => history.Event).WithMany().HasForeignKey(x => x.EventId).OnDelete(DeleteBehavior.Restrict);
+        builder.Property(history => history.FinishedAt);
+        builder.HasOne(history => history.Event).WithMany().HasForeignKey(history => history.EventId).OnDelete(DeleteBehavior.Restrict);
         builder.HasIndex(history => history.FinishedAt);
     }
 }

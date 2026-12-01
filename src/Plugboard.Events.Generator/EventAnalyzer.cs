@@ -87,9 +87,9 @@ public sealed class EventAnalyzer : DiagnosticAnalyzer
     {
         IEnumerable<(INamedTypeSymbol Type, string Name)> colliding = events
             .Select(static type => (Type: type, Name: GetEventName(type)))
-            .Where(static e => e.Name is not null)
-            .Select(static e => (e.Type, Name: e.Name!))
-            .GroupBy(static e => e.Name, StringComparer.Ordinal)
+            .Where(static eventType => eventType.Name is not null)
+            .Select(static eventType => (eventType.Type, Name: eventType.Name!))
+            .GroupBy(static eventType => eventType.Name, StringComparer.Ordinal)
             .Where(static byName => byName.Count() > 1)
             .SelectMany(static byName => byName);
 

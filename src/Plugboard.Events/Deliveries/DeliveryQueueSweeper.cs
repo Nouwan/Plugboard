@@ -122,9 +122,9 @@ internal sealed partial class DeliveryQueueSweeper<TContext>(
         await using TContext context = await contexts.CreateDbContextAsync(ct).ConfigureAwait(false);
 
         List<DeliveryQueueItem> page = await context.DeliveryQueue
-            .Include(d => d.Event)
-            .Where(d => (d.LockedBy == _node) && (d.NotBefore <= now))
-            .OrderBy(d => d.NotBefore)
+            .Include(delivery => delivery.Event)
+            .Where(delivery => (delivery.LockedBy == _node) && (delivery.NotBefore <= now))
+            .OrderBy(delivery => delivery.NotBefore)
             .Take(BatchSize)
             .ToListAsync(ct)
             .ConfigureAwait(false);
@@ -143,9 +143,9 @@ internal sealed partial class DeliveryQueueSweeper<TContext>(
         await using TContext context = await contexts.CreateDbContextAsync(ct).ConfigureAwait(false);
 
         List<DeliveryQueueItem> page = await context.DeliveryQueue
-            .Include(d => d.Event)
-            .Where(d => (d.LockedBy == null) && (d.NotBefore <= now))
-            .OrderBy(d => d.NotBefore)
+            .Include(delivery => delivery.Event)
+            .Where(delivery => (delivery.LockedBy == null) && (delivery.NotBefore <= now))
+            .OrderBy(delivery => delivery.NotBefore)
             .Take(BatchSize)
             .ToListAsync(ct)
             .ConfigureAwait(false);
@@ -163,9 +163,9 @@ internal sealed partial class DeliveryQueueSweeper<TContext>(
         await using TContext context = await contexts.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
 
         List<DeliveryQueueItem> page = await context.DeliveryQueue
-            .Include(d => d.Event)
-            .Where(d => (d.LockedBy == null) && (d.NotBefore == null))
-            .OrderBy(d => d.Id)
+            .Include(delivery => delivery.Event)
+            .Where(delivery => (delivery.LockedBy == null) && (delivery.NotBefore == null))
+            .OrderBy(delivery => delivery.Id)
             .Take(BatchSize)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);

@@ -41,11 +41,12 @@ internal sealed class DeadLetterConfiguration : IEntityTypeConfiguration<DeadLet
         builder.ToTable(EventTables.DeliveryDeadLetters);
         builder.HasKey(deadLetter => deadLetter.Id);
         builder.Property(deadLetter => deadLetter.Id).ValueGeneratedNever();
+        builder.Property(deadLetter => deadLetter.EventId);
         builder.Property(deadLetter => deadLetter.Subscription).HasMaxLength(200);
         builder.Property(deadLetter => deadLetter.Attempts);
         builder.Property(deadLetter => deadLetter.Error);
         builder.Property(deadLetter => deadLetter.FailedAt);
-        builder.HasOne(deadLetter => deadLetter.Event).WithMany().HasForeignKey(x => x.EventId)
+        builder.HasOne(deadLetter => deadLetter.Event).WithMany().HasForeignKey(deadLetter => deadLetter.EventId)
             .OnDelete(DeleteBehavior.Restrict);
     }
 }

@@ -15,10 +15,10 @@ namespace Plugboard.Events.Tests;
 [TestFixture]
 internal sealed class EventPublisherTests
 {
-    private static readonly Action<SubscriptionBuilder> TwoSubscriptions = b =>
+    private static readonly Action<SubscriptionBuilder> TwoSubscriptions = builder =>
     {
-        SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) => Task.CompletedTask);
-        SubscriptionServices.Register<OrderPlaced>(b, "audit", (e, ctx, sp, ct) => Task.CompletedTask);
+        SubscriptionServices.Register<OrderPlaced>(builder, "send-confirmation", (orderPlaced, ctx, sp, ct) => Task.CompletedTask);
+        SubscriptionServices.Register<OrderPlaced>(builder, "audit", (orderPlaced, ctx, sp, ct) => Task.CompletedTask);
     };
 
     [Test]
@@ -36,15 +36,15 @@ internal sealed class EventPublisherTests
 
         await using ShopContext check = db.CreateContext();
         EventEnvelope envelope = await check.Events.SingleAsync();
-        List<DeliveryQueueItem> queue = await check.DeliveryQueue.OrderBy(d => d.Subscription).ToListAsync();
+        List<DeliveryQueueItem> queue = await check.DeliveryQueue.OrderBy(delivery => delivery.Subscription).ToListAsync();
 
         Assert.That((envelope.Name, envelope.Payload), Is.EqualTo(("order.placed", """{"OrderId":1}""")));
-        Assert.That(queue.Select(d => (d.EventId, d.Subscription, d.LockedBy, d.Attempts)), Is.EqualTo(new[]
+        Assert.That(queue.Select(delivery => (delivery.EventId, delivery.Subscription, delivery.LockedBy, delivery.Attempts)), Is.EqualTo(new[]
         {
             (envelope.Id, "audit", (NodeId?)NodeId.Current, 1),
             (envelope.Id, "send-confirmation", (NodeId?)NodeId.Current, 1),
         }), "born reserved for this host's workers, which counts as the first attempt");
-        Assert.That(db.Published().Select(d => (d.Subscription, d.Event.Id)), Is.EquivalentTo([("audit", envelope.Id), ("send-confirmation", envelope.Id)]));
+        Assert.That(db.Published().Select(delivery => (delivery.Subscription, delivery.Event.Id)), Is.EquivalentTo([("audit", envelope.Id), ("send-confirmation", envelope.Id)]));
     }
 
     [Test]
@@ -61,7 +61,7 @@ internal sealed class EventPublisherTests
 
         await using ShopContext check = db.CreateContext();
         Assert.That(await check.DeliveryQueue.CountAsync(), Is.EqualTo(2));
-        Assert.That(db.Published().Select(d => d.Event.Payload), Is.EquivalentTo(["""{"OrderId":1}""", """{"OrderId":1}"""]));
+        Assert.That(db.Published().Select(delivery => delivery.Event.Payload), Is.EquivalentTo(["""{"OrderId":1}""", """{"OrderId":1}"""]));
     }
 
     [Test]
@@ -70,8 +70,8 @@ internal sealed class EventPublisherTests
         using var connection = new SqliteConnection("DataSource=:memory:");
         using ServiceProvider services = new ServiceCollection()
             .AddSingleton(NullLoggerFactory.Instance).AddLogging()
-            .AddDbContextFactory<ShopContext>(o => o.UseSqlite(connection))
-            .AddDbContextFactory<BillingPublishingContext>(o => o.UseSqlite(connection))
+            .AddDbContextFactory<ShopContext>(options => options.UseSqlite(connection))
+            .AddDbContextFactory<BillingPublishingContext>(options => options.UseSqlite(connection))
             .AddEventContext<ShopContext>()    // what the generated registration does for every IPublishingContext in a module, in any order
             .AddPlugboardEvents<ShopContext>()
             .AddEventContext<BillingPublishingContext>()
@@ -80,7 +80,7 @@ internal sealed class EventPublisherTests
         using ShopContext shop = services.GetRequiredService<IDbContextFactory<ShopContext>>().CreateDbContext();
         using BillingPublishingContext billingPublishing = services.GetRequiredService<IDbContextFactory<BillingPublishingContext>>().CreateDbContext();
 
-        Assert.That(services.GetServices<IHostedService>().Select(s => s.GetType().GetGenericTypeDefinition()),
+        Assert.That(services.GetServices<IHostedService>().Select(service => service.GetType().GetGenericTypeDefinition()),
             Is.EqualTo([typeof(NodeHeartbeatService<>), typeof(DeliveryQueueProcessor<>), typeof(DeliveryQueueSweeper<>)]));
         Assert.That(Interceptors(shop).OfType<PublishingContextInterceptor>().Count(), Is.EqualTo(1));
         Assert.That(Interceptors(billingPublishing).OfType<PublishingContextInterceptor>().Count(), Is.EqualTo(1));
@@ -108,7 +108,7 @@ internal sealed class EventPublisherTests
             await transaction.CommitAsync();
         }
 
-        Assert.That(db.Published().Select(d => d.Event.Payload), Is.EquivalentTo(["""{"OrderId":1}""", """{"OrderId":1}""", """{"OrderId":2}""", """{"OrderId":2}"""]));
+        Assert.That(db.Published().Select(delivery => delivery.Event.Payload), Is.EquivalentTo(["""{"OrderId":1}""", """{"OrderId":1}""", """{"OrderId":2}""", """{"OrderId":2}"""]));
     }
 
     [Test]
@@ -128,7 +128,7 @@ internal sealed class EventPublisherTests
         context.Publish(new OrderPlaced(2));
         await context.SaveChangesAsync();
 
-        Assert.That(db.Published().Select(d => d.Event.Payload), Is.EquivalentTo(["""{"OrderId":2}""", """{"OrderId":2}"""]));
+        Assert.That(db.Published().Select(delivery => delivery.Event.Payload), Is.EquivalentTo(["""{"OrderId":2}""", """{"OrderId":2}"""]));
     }
 
     [Test]
@@ -174,7 +174,7 @@ internal sealed class EventPublisherTests
             await next.CommitAsync();
         }
 
-        Assert.That(queue.Drain().Select(d => d.Event.Payload), Is.EqualTo(["""{"OrderId":2}"""]));
+        Assert.That(queue.Drain().Select(delivery => delivery.Event.Payload), Is.EqualTo(["""{"OrderId":2}"""]));
     }
 
     [Test]
@@ -183,10 +183,10 @@ internal sealed class EventPublisherTests
         using var connection = new SqliteConnection("DataSource=:memory:");
         connection.Open();
         await using ServiceProvider services = new ServiceCollection()
-            .AddDbContextPool<ShopContext>(o => o.UseSqlite(connection))
+            .AddDbContextPool<ShopContext>(options => options.UseSqlite(connection))
             .AddPlugboardEvents<ShopContext>()
             .AddEventContext<ShopContext>()
-            .AddSubscriptions(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) => Task.CompletedTask))
+            .AddSubscriptions(builder => SubscriptionServices.Register<OrderPlaced>(builder, "send-confirmation", (orderPlaced, ctx, sp, ct) => Task.CompletedTask))
             .BuildServiceProvider(validateScopes: true);
         var queue = services.GetRequiredService<NodeQueue>();
 
@@ -277,7 +277,7 @@ internal sealed class EventPublisherTests
         context.Publish(new OrderPlaced(2));
         await context.SaveChangesAsync();
 
-        Assert.That(db.Published().Select(d => d.Event.Payload), Is.EquivalentTo(["""{"OrderId":1}""", """{"OrderId":1}""", """{"OrderId":2}""", """{"OrderId":2}"""]));
+        Assert.That(db.Published().Select(delivery => delivery.Event.Payload), Is.EquivalentTo(["""{"OrderId":1}""", """{"OrderId":1}""", """{"OrderId":2}""", """{"OrderId":2}"""]));
     }
 
     [Test]
@@ -315,7 +315,7 @@ internal sealed class EventPublisherTests
         context.Publish(new OrderPlaced(2));
         await context.SaveChangesAsync();
 
-        Assert.That(db.Published().Select(d => d.Event.Payload), Is.EquivalentTo(["""{"OrderId":2}""", """{"OrderId":2}"""]));
+        Assert.That(db.Published().Select(delivery => delivery.Event.Payload), Is.EquivalentTo(["""{"OrderId":2}""", """{"OrderId":2}"""]));
     }
 
     [Test]
@@ -349,10 +349,10 @@ internal sealed class EventPublisherTests
 
     private static ServiceProvider PooledServices(SqliteConnection connection, Outage? outage = null) =>
         new ServiceCollection()
-            .AddDbContextPool<ShopContext>(o => o.UseSqlite(connection).AddInterceptors(outage ?? new Outage()))
+            .AddDbContextPool<ShopContext>(options => options.UseSqlite(connection).AddInterceptors(outage ?? new Outage()))
             .AddPlugboardEvents<ShopContext>()
             .AddEventContext<ShopContext>()
-            .AddSubscriptions(b => SubscriptionServices.Register<OrderPlaced>(b, "send-confirmation", (e, ctx, sp, ct) => Task.CompletedTask))
+            .AddSubscriptions(builder => SubscriptionServices.Register<OrderPlaced>(builder, "send-confirmation", (orderPlaced, ctx, sp, ct) => Task.CompletedTask))
             .BuildServiceProvider(validateScopes: true);
 
     [Test]
@@ -387,12 +387,12 @@ internal sealed class EventPublisherTests
     [Test]
     public async Task SaveChanges_OnAnotherModulesContext_ShouldStoreTheEventWithThatModulesChanges()
     {
-        using var db = new SqliteFixture(b => SubscriptionServices.Register<InvoiceIssued>(b, "book-invoice", (e, ctx, sp, ct) => Task.CompletedTask));
+        using var db = new SqliteFixture(builder => SubscriptionServices.Register<InvoiceIssued>(builder, "book-invoice", (invoiceIssued, ctx, sp, ct) => Task.CompletedTask));
         var invoice = new Invoice { Id = 1 };
 
         await using (BillingPublishingContext billingPublishing = db.CreateBillingContext())
         {
-            Assert.That(billingPublishing.GetService<IDesignTimeModel>().Model.GetEntityTypes().Where(e => e.ClrType != typeof(Invoice)).All(e => e.IsTableExcludedFromMigrations()), Is.True);
+            Assert.That(billingPublishing.GetService<IDesignTimeModel>().Model.GetEntityTypes().Where(entityType => entityType.ClrType != typeof(Invoice)).All(entityType => entityType.IsTableExcludedFromMigrations()), Is.True);
             billingPublishing.Publish(new InvoiceIssued(invoice.Id));
             billingPublishing.Invoices.Add(invoice);
             await billingPublishing.SaveChangesAsync();
@@ -407,7 +407,7 @@ internal sealed class EventPublisherTests
     [Test]
     public async Task SaveChanges_WhenTheChannelIsFull_ShouldWaitForRoomInsteadOfDropping()
     {
-        using var db = new SqliteFixture(TwoSubscriptions, static o => o.ChannelCapacity = 1);
+        using var db = new SqliteFixture(TwoSubscriptions, static options => options.ChannelCapacity = 1);
         await db.Queue.EnqueueAsync(DeliveryQueueItem.Create(EventEnvelope.Create(new OrderPlaced(0)), "filler", NodeId.Current, DateTimeOffset.UtcNow), CancellationToken.None);
 
         await using ShopContext context = db.CreateContext();
@@ -460,7 +460,7 @@ internal sealed class EventPublisherTests
         }
 
         await using ShopContext context = db.CreateContext();
-        List<DeliveryQueueItem> loaded = await context.DeliveryQueue.Include(d => d.Event).ToListAsync();
+        List<DeliveryQueueItem> loaded = await context.DeliveryQueue.Include(delivery => delivery.Event).ToListAsync();
         context.DeliveryQueue.Attach(DeliveryQueueItem.Create(loaded[0].Event, "attached", NodeId.Current, DateTimeOffset.UtcNow));
         context.Orders.Add(new Order { Id = 2 });
         await context.SaveChangesAsync();

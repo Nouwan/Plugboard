@@ -14,11 +14,11 @@ public static class PlugboardEventsServiceCollectionExtensions
         where TContext : DbContext, IEventStoreContext
     {
         services.AddOptions<PlugboardEventsOptions>()
-            .Validate(static o => o.SweepInterval > TimeSpan.Zero, "SweepInterval must be positive.")
-            .Validate(static o => o.NodeTimeout > TimeSpan.Zero, "NodeTimeout must be positive.")
-            .Validate(static o => o.StaleDeliveryTimeout > TimeSpan.Zero, "StaleDeliveryTimeout must be positive.")
-            .Validate(static o => o.Concurrency > 0, "Concurrency must be positive.")
-            .Validate(static o => o.ChannelCapacity > 0, "ChannelCapacity must be positive.")
+            .Validate(static options => options.SweepInterval > TimeSpan.Zero, "SweepInterval must be positive.")
+            .Validate(static options => options.NodeTimeout > TimeSpan.Zero, "NodeTimeout must be positive.")
+            .Validate(static options => options.StaleDeliveryTimeout > TimeSpan.Zero, "StaleDeliveryTimeout must be positive.")
+            .Validate(static options => options.Concurrency > 0, "Concurrency must be positive.")
+            .Validate(static options => options.ChannelCapacity > 0, "ChannelCapacity must be positive.")
             .ValidateOnStart();
 
         if (configure is not null)

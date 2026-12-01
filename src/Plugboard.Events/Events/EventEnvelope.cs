@@ -37,9 +37,11 @@ internal sealed class EventEnvelopeConfiguration : IEntityTypeConfiguration<Even
     public void Configure(EntityTypeBuilder<EventEnvelope> builder)
     {
         builder.ToTable(EventTables.Events);
-        builder.HasKey(x => x.Id);
-        builder.Property(x => x.Name).HasMaxLength(200);
-        builder.Property(x => x.Payload);
-        builder.HasIndex(x => x.OccurredAt);
+        builder.HasKey(envelope => envelope.Id);
+        builder.Property(envelope => envelope.Id).ValueGeneratedNever();
+        builder.Property(envelope => envelope.Name).HasMaxLength(200);
+        builder.Property(envelope => envelope.Payload);
+        builder.Property(envelope => envelope.OccurredAt);
+        builder.HasIndex(envelope => envelope.OccurredAt);
     }
 }
