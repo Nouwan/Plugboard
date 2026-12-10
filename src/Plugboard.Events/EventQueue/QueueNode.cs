@@ -28,7 +28,7 @@ public readonly record struct NodeId
     public override string ToString() => Value;
 
 
-    internal static readonly NodeId Current = new($"{Environment.MachineName}_{Guid.CreateVersion7():N}");
+    internal static NodeId Create() => new($"{Environment.MachineName}_{Guid.CreateVersion7():N}");
 }
 
 internal sealed class QueueNodeConfiguration : IEntityTypeConfiguration<QueueNode>

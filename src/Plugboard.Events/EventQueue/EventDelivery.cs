@@ -8,11 +8,11 @@ namespace Plugboard.Events;
 /// <summary>
 /// An event queued for one subscription
 /// </summary>
-[EntityTypeConfiguration(typeof(QueuedEventConfiguration))]
-public sealed class QueuedEvent
+[EntityTypeConfiguration(typeof(EventDeliveryConfiguration))]
+public sealed class EventDelivery
 {
     [JsonConstructor]
-    private QueuedEvent(string name, string payload, DateTimeOffset occurredAt, string subscription,
+    private EventDelivery(string name, string payload, DateTimeOffset occurredAt, string subscription,
         int attempts, NodeId? lockedBy, DateTimeOffset? notBefore, DateTimeOffset updatedAt)
     {
         Name = name;
@@ -36,18 +36,18 @@ public sealed class QueuedEvent
     public DateTimeOffset? NotBefore { get; private set; }
     public DateTimeOffset UpdatedAt { get; private set; }
 
-    internal static QueuedEvent RetryDeadLetter(DeadLetter deadLetter) =>
+    internal static EventDelivery RetryDeadLetter(DeadLetter deadLetter) =>
         new(deadLetter.Name, deadLetter.Payload, deadLetter.OccurredAt, deadLetter.Subscription,
             attempts: 0, lockedBy: null, notBefore: null, DateTimeOffset.UtcNow)
         {
             Id = deadLetter.Id,
         };
 
-    internal static QueuedEvent Create(EventEnvelope envelope, string subscription, DateTimeOffset now) =>
+    internal static EventDelivery Create(EventEnvelope envelope, string subscription, DateTimeOffset now) =>
         new(envelope.Name, envelope.Payload, envelope.OccurredAt, subscription,
             attempts: 0, lockedBy: null, notBefore: null, now);
 
-    internal static QueuedEvent CreateNotDurable(EventEnvelope envelope, string subscription, NodeId node, DateTimeOffset now) =>
+    internal static EventDelivery CreateNotDurable(EventEnvelope envelope, string subscription, NodeId node, DateTimeOffset now) =>
         new(envelope.Name, envelope.Payload, envelope.OccurredAt, subscription,
             attempts: 1, lockedBy: node, notBefore: null, now)
         {
@@ -65,9 +65,9 @@ public sealed class QueuedEvent
     }
 }
 
-internal sealed class QueuedEventConfiguration : IEntityTypeConfiguration<QueuedEvent>
+internal sealed class EventDeliveryConfiguration : IEntityTypeConfiguration<EventDelivery>
 {
-    public void Configure(EntityTypeBuilder<QueuedEvent> builder)
+    public void Configure(EntityTypeBuilder<EventDelivery> builder)
     {
         builder.ToTable(EventTables.EventQueue);
         builder.HasKey(item => item.Id);

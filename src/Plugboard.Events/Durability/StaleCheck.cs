@@ -14,17 +14,17 @@ internal static class StaleCheck
         events.Subscribe("plugboard.stale-check", CheckAsync).NotDurable().WithWorkers(1);
     }
 
-    internal static async Task CheckAsync(StaleCheckDue due, Func<IEventStoreContext> createContext, EventPublisher publisher,
+    internal static async Task CheckAsync(StaleCheckDue due, EventRouter router, Func<IEventStoreContext> createContext, EventPublisher publisher,
         IOptions<PlugboardEventsOptions> options, TimeProvider time, CancellationToken ct)
     {
-        DateTimeOffset staleBefore = time.GetUtcNow() - options.Value.StaleEventTimeout;
-        NodeId node = NodeId.Current;
+        DateTimeOffset staleBefore = time.GetUtcNow() - options.Value.StaleDeliveryTimeout;
+        NodeId node = router.Node;
         await using IEventStoreContext context = createContext();
 
-        List<QueuedEvent> found = await context.EventQueue
+        List<EventDelivery> found = await context.EventQueue
             .AsNoTracking()
-            .Where(queuedEvent => (queuedEvent.LockedBy == node) && (queuedEvent.NotBefore == null) && (queuedEvent.UpdatedAt < staleBefore))
-            .OrderBy(queuedEvent => queuedEvent.UpdatedAt)
+            .Where(delivery => (delivery.LockedBy == node) && (delivery.NotBefore == null) && (delivery.UpdatedAt < staleBefore))
+            .OrderBy(delivery => delivery.UpdatedAt)
             .Take(Claim.BatchSize)
             .ToListAsync(ct)
             .ConfigureAwait(false);

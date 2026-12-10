@@ -15,7 +15,7 @@ public interface IEventStoreContext : IAsyncDisposable
     DbSet<QueueNode> QueueNodes { get; }
 
     /// <summary>The events waiting to be handled, one per subscription.</summary>
-    DbSet<QueuedEvent> EventQueue { get; }
+    DbSet<EventDelivery> EventQueue { get; }
 
     /// <summary>Saves the tracked changes; every <see cref="DbContext"/> already has it.</summary>
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);

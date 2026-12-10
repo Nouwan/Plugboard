@@ -57,7 +57,6 @@ internal sealed class EventsOptionsExtension(bool owner) : IDbContextOptionsExte
             debugInfo["PlugboardEvents:Owner"] = Extension.Owner.ToString();
     }
 
-    /// <summary>Marks the event tables excluded from migrations once the model is complete.</summary>
     private sealed class ExcludeEventTablesFromMigrations : IConventionSetPlugin, IModelFinalizingConvention
     {
         public ConventionSet ModifyConventions(ConventionSet conventionSet)
@@ -68,7 +67,7 @@ internal sealed class EventsOptionsExtension(bool owner) : IDbContextOptionsExte
 
         public void ProcessModelFinalizing(IConventionModelBuilder modelBuilder, IConventionContext<IConventionModelBuilder> context)
         {
-            foreach (IConventionEntityType eventTable in modelBuilder.Metadata.GetEntityTypes().Where(EventTables.Contains))
+            foreach (IConventionEntityType eventTable in modelBuilder.Metadata.GetEntityTypes().Where(EventTables.ContainsTableType))
             {
                 eventTable.Builder.ExcludeTableFromMigrations(true);
             }

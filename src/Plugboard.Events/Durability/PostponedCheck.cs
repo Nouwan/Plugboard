@@ -13,17 +13,17 @@ internal static class PostponedCheck
         events.Subscribe("plugboard.postponed-check", CheckAsync).NotDurable().WithWorkers(1);
     }
 
-    internal static async Task CheckAsync(PostponedCheckDue due, Func<IEventStoreContext> createContext, EventPublisher publisher,
+    internal static async Task CheckAsync(PostponedCheckDue due, EventRouter router, Func<IEventStoreContext> createContext, EventPublisher publisher,
         TimeProvider time, CancellationToken ct)
     {
         DateTimeOffset now = time.GetUtcNow();
-        NodeId node = NodeId.Current;
+        NodeId node = router.Node;
         await using IEventStoreContext context = createContext();
 
-        List<QueuedEvent> found = await context.EventQueue
+        List<EventDelivery> found = await context.EventQueue
             .AsNoTracking()
-            .Where(queuedEvent => (queuedEvent.LockedBy == node) && (queuedEvent.NotBefore <= now))
-            .OrderBy(queuedEvent => queuedEvent.NotBefore)
+            .Where(delivery => (delivery.LockedBy == node) && (delivery.NotBefore <= now))
+            .OrderBy(delivery => delivery.NotBefore)
             .Take(Claim.BatchSize)
             .ToListAsync(ct)
             .ConfigureAwait(false);

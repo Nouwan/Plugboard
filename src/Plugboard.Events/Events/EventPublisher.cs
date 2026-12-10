@@ -3,20 +3,20 @@ namespace Plugboard.Events;
 /// <summary>Publishes events from code that has no entity to publish them on.</summary>
 public sealed class EventPublisher
 {
-    private readonly EventChannel _channel;
+    private readonly EventRouter _router;
     private readonly Func<IEventStoreContext> _createContext;
     private readonly TimeProvider _time;
 
-    internal EventPublisher(EventChannel channel, Func<IEventStoreContext> createContext, TimeProvider time)
+    internal EventPublisher(EventRouter router, Func<IEventStoreContext> createContext, TimeProvider time)
     {
-        _channel = channel;
+        _router = router;
         _createContext = createContext;
         _time = time;
     }
 
-    private async Task StoreAsync(QueuedEvent[] stored, DateTimeOffset now, CancellationToken ct)
+    private async Task StoreAsync(IReadOnlyList<EventDelivery> stored, DateTimeOffset now, CancellationToken ct)
     {
-        _channel.ClaimWhatFits(stored, now);
+        _router.ClaimWhatFits(stored, now);
         await using IEventStoreContext context = _createContext();
         context.EventQueue.AddRange(stored);
         await context.SaveChangesAsync(ct).ConfigureAwait(false);
@@ -30,14 +30,13 @@ public sealed class EventPublisher
     {
         var envelope = EventEnvelope.Create(integrationEvent);
         DateTimeOffset now = _time.GetUtcNow();
-        IReadOnlyList<QueuedEvent> queuedEvents = _channel.CreateQueuedEvents(envelope, now);
-        QueuedEvent[] stored = queuedEvents.Where(queuedEvent => _channel.IsDurable(queuedEvent)).ToArray();
+        EventDeliveries deliveries = _router.CreateDeliveries(envelope, now);
 
-        if (stored.Length > 0)
+        if (deliveries.Durable.Count > 0)
         {
-            await StoreAsync(stored, now, ct).ConfigureAwait(false);
+            await StoreAsync(deliveries.Durable, now, ct).ConfigureAwait(false);
         }
 
-        _channel.EnqueueClaimed(queuedEvents);
+        _router.Enqueue(deliveries);
     }
 }

@@ -8,6 +8,7 @@
         <OutputType>Exe</OutputType>
         <EnableNUnitRunner>true</EnableNUnitRunner>
         <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
+        <InterceptorsNamespaces>$(InterceptorsNamespaces);Plugboard.Events.Generated</InterceptorsNamespaces>
     </PropertyGroup>
 
     <ItemGroup>
@@ -33,7 +34,7 @@
 
     <ItemGroup>
         <ProjectReference Include="..\..\src\Plugboard.Events\Plugboard.Events.csproj" />
-        <ProjectReference Include="..\..\src\Plugboard.Events.Generator\Plugboard.Events.Generator.csproj" />
+        <ProjectReference Include="..\..\src\Plugboard.Events.Generator\Plugboard.Events.Generator.csproj" OutputItemType="Analyzer" />
     </ItemGroup>
 
 </Project>

@@ -14,17 +14,17 @@ internal static class UnclaimedCheck
     }
 
     internal static async Task CheckAsync(UnclaimedCheckDue due, Func<IEventStoreContext> createContext, EventPublisher publisher,
-        EventChannel channel, TimeProvider time, CancellationToken ct)
+        EventRouter router, TimeProvider time, CancellationToken ct)
     {
         DateTimeOffset now = time.GetUtcNow();
-        string[] subscriptions = channel.DurableSubscriptionNames();
+        string[] subscriptions = router.DurableSubscriptionNames();
         await using IEventStoreContext context = createContext();
 
-        List<QueuedEvent> found = await context.EventQueue
+        List<EventDelivery> found = await context.EventQueue
             .AsNoTracking()
-            .Where(queuedEvent => (queuedEvent.LockedBy == null) && ((queuedEvent.NotBefore == null) || (queuedEvent.NotBefore <= now)))
-            .Where(queuedEvent => subscriptions.Contains(queuedEvent.Subscription))
-            .OrderBy(queuedEvent => queuedEvent.Id)
+            .Where(delivery => (delivery.LockedBy == null) && ((delivery.NotBefore == null) || (delivery.NotBefore <= now)))
+            .Where(delivery => subscriptions.Contains(delivery.Subscription))
+            .OrderBy(delivery => delivery.Id)
             .Take(Claim.BatchSize)
             .ToListAsync(ct)
             .ConfigureAwait(false);

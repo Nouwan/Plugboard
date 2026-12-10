@@ -29,7 +29,7 @@ public sealed class DeadLetter
     public string Error { get; }
     public DateTimeOffset FailedAt { get; }
 
-    internal static DeadLetter Create(QueuedEvent item, string error, DateTimeOffset now) =>
+    internal static DeadLetter Create(EventDelivery item, string error, DateTimeOffset now) =>
         new(item.Id, item.Name, item.Payload, item.OccurredAt, item.Subscription, item.Attempts, error, now);
 }
 
