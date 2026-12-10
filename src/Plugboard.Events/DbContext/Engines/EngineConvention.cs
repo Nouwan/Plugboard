@@ -35,7 +35,7 @@ internal sealed class EngineConvention(IDatabaseProvider provider) : IConvention
 
     public void ProcessModelFinalizing(IConventionModelBuilder modelBuilder, IConventionContext<IConventionModelBuilder> context)
     {
-        foreach (IConventionEntityType eventTable in modelBuilder.Metadata.GetEntityTypes().Where(EventTables.Contains))
+        foreach (IConventionEntityType eventTable in modelBuilder.Metadata.GetEntityTypes().Where(EventTables.ContainsTableType))
         {
             Apply(eventTable);
         }

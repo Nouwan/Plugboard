@@ -8,6 +8,18 @@ namespace Plugboard.Events;
 [EditorBrowsable(EditorBrowsableState.Never)]
 public static class SubscriptionServiceCollectionExtensions
 {
+    private static void AddSubscriber(IServiceCollection services, SubscriptionBuilder builder)
+    {
+        if (builder.Durable)
+        {
+            services.AddSingleton<ISubscriber>(provider => ActivatorUtilities.CreateInstance<DurableSubscriber>(provider, builder));
+        }
+        else
+        {
+            services.AddSingleton<ISubscriber>(provider => ActivatorUtilities.CreateInstance<MemorySubscriber>(provider, builder));
+        }
+    }
+
     /// <summary>Registers the subscriptions made by <paramref name="subscribe"/>.</summary>
     public static IServiceCollection AddSubscriptions(this IServiceCollection services, Action<SubscriptionsBuilder> subscribe)
     {
@@ -17,6 +29,7 @@ public static class SubscriptionServiceCollectionExtensions
         foreach (SubscriptionBuilder builder in subscriptions.Builders)
         {
             services.AddSingleton(provider => ActivatorUtilities.CreateInstance<Subscription>(provider, builder));
+            AddSubscriber(services, builder);
         }
 
         return services;

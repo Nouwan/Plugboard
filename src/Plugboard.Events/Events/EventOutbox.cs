@@ -4,25 +4,24 @@ namespace Plugboard.Events;
 public sealed class EventOutbox
 {
     private readonly List<EventEnvelope> _published = [];
-    private readonly Dictionary<EventEnvelope, IReadOnlyList<QueuedEvent>> _queued = [];
-    private readonly List<QueuedEvent> _attached = [];
+    private readonly Dictionary<EventEnvelope, EventDeliveries> _deliveries = [];
+    private readonly List<EventDeliveries> _attached = [];
 
-    /// <summary>The events published and not stored yet.</summary>
-    public IReadOnlyList<EventEnvelope> Published => _published;
+    internal IReadOnlyList<EventEnvelope> Published => _published;
 
     /// <summary>Publishes <paramref name="integrationEvent"/> with the next save of the context that tracks the entity.</summary>
     public void Publish<TEvent>(TEvent integrationEvent) => _published.Add(EventEnvelope.Create(integrationEvent));
 
     internal Guid? Transaction { get; private set; }
 
-    internal IReadOnlyList<QueuedEvent> QueuedEventsOf(EventEnvelope envelope) => _queued.GetValueOrDefault(envelope, []);
+    internal EventDeliveries? DeliveriesOf(EventEnvelope envelope) => _deliveries.GetValueOrDefault(envelope);
 
-    internal void SetQueuedEvents(EventEnvelope envelope, IReadOnlyList<QueuedEvent> queuedEvents) => _queued[envelope] = queuedEvents;
+    internal void SetDeliveries(EventEnvelope envelope, EventDeliveries deliveries) => _deliveries[envelope] = deliveries;
 
-    internal IReadOnlyList<QueuedEvent> Drain()
+    internal IReadOnlyList<EventDeliveries> Drain()
     {
-        QueuedEvent[] saved = _queued.Values.SelectMany(static queuedEvents => queuedEvents).ToArray();
-        _queued.Clear();
+        EventDeliveries[] saved = _deliveries.Values.ToArray();
+        _deliveries.Clear();
         _published.Clear();
         return saved;
     }
@@ -33,14 +32,14 @@ public sealed class EventOutbox
         Transaction = transaction;
     }
 
-    internal IReadOnlyList<QueuedEvent> Commit(Guid transaction)
+    internal IReadOnlyList<EventDeliveries> Commit(Guid transaction)
     {
         if (Transaction != transaction)
         {
             return [];
         }
 
-        QueuedEvent[] saved = _attached.ToArray();
+        EventDeliveries[] saved = _attached.ToArray();
         Rollback(transaction);
         return saved;
     }

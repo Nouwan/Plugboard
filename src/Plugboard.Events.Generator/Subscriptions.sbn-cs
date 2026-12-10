@@ -14,7 +14,7 @@ namespace {{ root_namespace }};
         {{ accessibility }} IServiceCollection Add{{ module }}Events()
         {
             {{- for context in event_contexts }}
-            services.AddEventContext<{{ context }}>();
+            services.AddPublishingContext<{{ context }}>();
             {{- end }}
             return services.AddSubscriptions(static events =>
             {

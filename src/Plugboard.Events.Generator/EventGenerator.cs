@@ -101,7 +101,6 @@ public sealed class EventGenerator : IIncrementalGenerator
             return;
         }
 
-        // One method per module, named after it, so a host can call every module's without ambiguity.
         string module = model.RootNamespace.Replace(".", "");
 
         context.AddSource("Subscriptions.g.cs", TemplateTools.RenderTemplate("Subscriptions",
@@ -125,16 +124,7 @@ public sealed class EventGenerator : IIncrementalGenerator
             new { Interceptors = ordered }));
     }
 
-    /// <param name="SubscribeMethods">Fully qualified [Subscribe] methods.</param>
-    /// <param name="EventContexts">Fully qualified types implementing IPublishingContext.</param>
-    /// <param name="IsPublic">Whether the assembly is marked with [PublicEventRegistration].</param>
     private sealed record RegistrationModel(EquatableArray<string> SubscribeMethods, EquatableArray<string> EventContexts, string RootNamespace, bool IsPublic);
 
-    /// <param name="Version">Interceptable location version, as the compiler wants it in [InterceptsLocation].</param>
-    /// <param name="Data">Opaque interceptable location data.</param>
-    /// <param name="DelegateType">The handler's natural delegate type, used to cast the Delegate argument.</param>
-    /// <param name="Method">The intercepted method; the interceptor must carry the same name.</param>
-    /// <param name="Register">SubscriptionServices method to call: generic Register for the event.</param>
-    /// <param name="Call">C# expression invoking the typed handler with <c>e</c>, <c>ctx</c>, <c>sp</c> and <c>ct</c>.</param>
     private sealed record InterceptorInfo(int Version, string Data, string Method, string DelegateType, string Register, string Call);
 }

@@ -2,7 +2,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Plugboard.Events;
 
-internal static class EventStoreExtensions
+public static class EventStoreExtensions
 {
     private static readonly int[] BackoffInMinutes = [1, 2, 5, 10, 15, 30, 60];
 
@@ -15,14 +15,14 @@ internal static class EventStoreExtensions
     extension(IEventStoreContext context)
     {
         /// <summary>
-        /// Retries the provided dead letter item by putting it back in the event queue
+        /// Retries a dead lettered delivery by re-adding it to the queue
         /// </summary>
-        /// <param name="deadLetter">deadLetter entry to be retried</param>
+        /// <param name="deadLetter">Item to retry delivery</param>
         /// <param name="ct">Cancellation token</param>
         public async Task RetryDeadLetterAsync(DeadLetter deadLetter, CancellationToken ct)
         {
             context.DeadLetters.Remove(deadLetter);
-            context.EventQueue.Add(QueuedEvent.RetryDeadLetter(deadLetter));
+            context.EventQueue.Add(EventDelivery.RetryDeadLetter(deadLetter));
             await context.SaveChangesAsync(ct).ConfigureAwait(false);
         }
 
@@ -48,10 +48,10 @@ internal static class EventStoreExtensions
             NodeId? nobody = null;
 
             return context.EventQueue
-                .Where(queuedEvent => queuedEvent.LockedBy == node)
+                .Where(delivery => delivery.LockedBy == node)
                 .ExecuteUpdateRetryAsync(setters => setters
-                    .SetProperty(queuedEvent => queuedEvent.LockedBy, nobody)
-                    .SetProperty(queuedEvent => queuedEvent.UpdatedAt, now), time, ct);
+                    .SetProperty(delivery => delivery.LockedBy, nobody)
+                    .SetProperty(delivery => delivery.UpdatedAt, now), time, ct);
         }
 
         internal Task<int> RemoveNodeAsync(NodeId node, TimeProvider time, CancellationToken ct) =>
@@ -59,44 +59,44 @@ internal static class EventStoreExtensions
                 .Where(queueNode => queueNode.Id == node)
                 .ExecuteDeleteRetryAsync(time, ct);
 
-        private IQueryable<QueuedEvent> WhereUnchanged(QueuedEvent queuedEvent)
+        private IQueryable<EventDelivery> WhereUnchanged(EventDelivery delivery)
         {
-            Guid id = queuedEvent.Id;
-            NodeId? lockedBy = queuedEvent.LockedBy;
-            int attempts = queuedEvent.Attempts;
+            Guid id = delivery.Id;
+            NodeId? lockedBy = delivery.LockedBy;
+            int attempts = delivery.Attempts;
 
             return context.EventQueue
                 .Where(stored => (stored.Id == id) && (stored.LockedBy == lockedBy) && (stored.Attempts == attempts));
         }
 
-        internal Task<int> FinishAsync(QueuedEvent queuedEvent, TimeProvider time, CancellationToken ct) =>
-            context.WhereUnchanged(queuedEvent).ExecuteDeleteRetryAsync(time, ct);
+        internal Task<int> FinishAsync(EventDelivery delivery, TimeProvider time, CancellationToken ct) =>
+            context.WhereUnchanged(delivery).ExecuteDeleteRetryAsync(time, ct);
 
-        internal Task<int> RetryAsync(QueuedEvent queuedEvent, TimeProvider time, CancellationToken ct)
+        internal Task<int> RetryAsync(EventDelivery delivery, TimeProvider time, CancellationToken ct)
         {
             DateTimeOffset now = time.GetUtcNow();
-            DateTimeOffset? notBefore = Backoff(queuedEvent.Attempts, now);
+            DateTimeOffset? notBefore = Backoff(delivery.Attempts, now);
 
-            return context.WhereUnchanged(queuedEvent)
+            return context.WhereUnchanged(delivery)
                 .ExecuteUpdateRetryAsync(setters => setters
                     .SetProperty(stored => stored.NotBefore, notBefore)
                     .SetProperty(stored => stored.UpdatedAt, now), time, ct);
         }
 
-        internal Task<bool> DeadLetterAsync(QueuedEvent queuedEvent, string error, TimeProvider time, CancellationToken ct)
+        internal Task<bool> DeadLetterAsync(EventDelivery delivery, string error, TimeProvider time, CancellationToken ct)
         {
-            context.EventQueue.Remove(queuedEvent);
-            context.DeadLetters.Add(DeadLetter.Create(queuedEvent, error, time.GetUtcNow()));
+            context.EventQueue.Remove(delivery);
+            context.DeadLetters.Add(DeadLetter.Create(delivery, error, time.GetUtcNow()));
             return context.SaveChangesRetryAsync(time, ct);
         }
 
-        internal async Task<int> ReserveAsync(QueuedEvent queuedEvent, NodeId node, TimeProvider time, CancellationToken ct)
+        internal async Task<int> ReserveAsync(EventDelivery delivery, NodeId node, TimeProvider time, CancellationToken ct)
         {
             DateTimeOffset now = time.GetUtcNow();
             NodeId? lockedBy = node;
             DateTimeOffset? notBefore = null;
 
-            int reserved = await context.WhereUnchanged(queuedEvent)
+            int reserved = await context.WhereUnchanged(delivery)
                 .ExecuteUpdateRetryAsync(setters => setters
                     .SetProperty(stored => stored.LockedBy, lockedBy)
                     .SetProperty(stored => stored.NotBefore, notBefore)
@@ -106,7 +106,7 @@ internal static class EventStoreExtensions
 
             if (reserved == 1)
             {
-                queuedEvent.Reserve(node, now);
+                delivery.Reserve(node, now);
             }
 
             return reserved;

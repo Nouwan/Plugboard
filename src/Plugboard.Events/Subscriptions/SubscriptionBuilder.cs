@@ -3,7 +3,7 @@ namespace Plugboard.Events;
 /// <summary>The settings of one subscribed handler; the subscription is built from them when the host starts.</summary>
 public sealed class SubscriptionBuilder
 {
-    internal SubscriptionBuilder(string name, string eventName, Func<QueuedEvent, SubscriptionContext, IServiceProvider, CancellationToken, Task> invoke)
+    internal SubscriptionBuilder(string name, string eventName, Func<EventDelivery, SubscriptionContext, IServiceProvider, CancellationToken, Task> invoke)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         Name = name;
@@ -23,7 +23,7 @@ public sealed class SubscriptionBuilder
 
     internal bool Durable { get; private set; } = true;
 
-    internal Func<QueuedEvent, SubscriptionContext, IServiceProvider, CancellationToken, Task> Invoke { get; }
+    internal Func<EventDelivery, SubscriptionContext, IServiceProvider, CancellationToken, Task> Invoke { get; }
 
     /// <summary>Cancels the handler after <paramref name="maxDuration"/>.</summary>
     public SubscriptionBuilder WithMaxDuration(TimeSpan maxDuration)
@@ -57,12 +57,9 @@ public sealed class SubscriptionBuilder
     }
 }
 
-/// <summary>Defaults applied to subscriptions.</summary>
 internal static class SubscriptionDefaults
 {
-    /// <summary>How long a handler may run before it is cancelled and the attempt is treated as failed.</summary>
     public static TimeSpan MaxDuration => TimeSpan.FromSeconds(30);
 
-    /// <summary>Attempts after which a queued event is dead-lettered instead of retried.</summary>
     public static int MaxAttempts => 5;
 }

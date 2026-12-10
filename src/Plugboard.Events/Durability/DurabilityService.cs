@@ -6,7 +6,8 @@ using static Plugboard.Events.Jitter;
 namespace Plugboard.Events;
 
 internal sealed partial class DurabilityService(
-    EventChannel channel,
+    EventRouter router,
+    IEnumerable<ISubscriber> subscribers,
     EventPublisher publisher,
     Func<IEventStoreContext> createContext,
     IOptions<PlugboardEventsOptions> options,
@@ -14,7 +15,7 @@ internal sealed partial class DurabilityService(
     ILogger<DurabilityService> logger) : BackgroundService
 {
     private readonly PlugboardEventsOptions _options = options.Value;
-    private readonly NodeId _node = NodeId.Current;
+    private readonly NodeId _node = router.Node;
 
     private async Task PublishOnEveryTickAsync<TEvent>(TEvent due, TimeSpan interval, CancellationToken stoppingToken)
     {
@@ -26,9 +27,9 @@ internal sealed partial class DurabilityService(
         }
     }
 
-    private Task[] StartWorkers(CancellationToken stoppingToken) =>
-        channel.Subscriptions
-            .Select(subscription => subscription.StartWorkers(stoppingToken))
+    private Task[] StartSubscribers(CancellationToken stoppingToken) =>
+        subscribers
+            .Select(subscriber => subscriber.RunAsync(stoppingToken))
             .ToArray();
 
     private Task[] StartTimers(CancellationToken stoppingToken) =>
@@ -42,9 +43,9 @@ internal sealed partial class DurabilityService(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        Task[] workers = StartWorkers(stoppingToken);
+        Task[] subscribing = StartSubscribers(stoppingToken);
         Task[] timers = StartTimers(stoppingToken);
-        Task[] running = workers.Concat(timers).ToArray();
+        Task[] running = subscribing.Concat(timers).ToArray();
         Task first = await Task.WhenAny(running).ConfigureAwait(false);
 
         if (first.IsFaulted)

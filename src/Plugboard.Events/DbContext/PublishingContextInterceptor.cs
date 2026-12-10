@@ -3,15 +3,16 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace Plugboard.Events;
 
-internal sealed class PublishingContextInterceptor(EventChannel channel, TimeProvider time)
+internal sealed class PublishingContextInterceptor(EventRouter router, TimeProvider time)
     : SaveChangesInterceptor
 {
     private static bool IsAdded(DbContext context, EventOutbox outbox, EventEnvelope envelope) =>
-        outbox.QueuedEventsOf(envelope).Any(queuedEvent => context.Entry(queuedEvent).State != EntityState.Detached);
+        outbox.DeliveriesOf(envelope) is { } deliveries
+        && deliveries.Durable.Any(delivery => context.Entry(delivery).State != EntityState.Detached);
 
-    private List<QueuedEvent> AddEvents(DbContext context, EventOutbox outbox)
+    private List<EventDelivery> AddEvents(DbContext context, EventOutbox outbox)
     {
-        var added = new List<QueuedEvent>();
+        var added = new List<EventDelivery>();
 
         foreach (EventEnvelope envelope in outbox.Published)
         {
@@ -20,11 +21,10 @@ internal sealed class PublishingContextInterceptor(EventChannel channel, TimePro
                 continue;
             }
 
-            IReadOnlyList<QueuedEvent> queuedEvents = channel.CreateQueuedEvents(envelope, time.GetUtcNow());
-            QueuedEvent[] stored = queuedEvents.Where(queuedEvent => channel.IsDurable(queuedEvent)).ToArray();
-            context.Set<QueuedEvent>().AddRange(stored);
-            outbox.SetQueuedEvents(envelope, queuedEvents);
-            added.AddRange(stored);
+            EventDeliveries deliveries = router.CreateDeliveries(envelope, time.GetUtcNow());
+            context.Set<EventDelivery>().AddRange(deliveries.Durable);
+            outbox.SetDeliveries(envelope, deliveries);
+            added.AddRange(deliveries.Durable);
         }
 
         return added;
@@ -40,7 +40,7 @@ internal sealed class PublishingContextInterceptor(EventChannel channel, TimePro
 
     private void BeforeSave(DbContext context)
     {
-        var added = new List<QueuedEvent>();
+        var added = new List<EventDelivery>();
 
         foreach (EventOutbox outbox in context.GetOutboxes())
         {
@@ -48,7 +48,7 @@ internal sealed class PublishingContextInterceptor(EventChannel channel, TimePro
             added.AddRange(AddEvents(context, outbox));
         }
 
-        channel.ClaimWhatFits(added, time.GetUtcNow());
+        router.ClaimWhatFits(added, time.GetUtcNow());
     }
 
     private void AfterSave(DbContext context)
@@ -61,7 +61,7 @@ internal sealed class PublishingContextInterceptor(EventChannel channel, TimePro
                 continue;
             }
 
-            channel.EnqueueClaimed(outbox.Drain());
+            router.Enqueue(outbox.Drain());
         }
     }
 

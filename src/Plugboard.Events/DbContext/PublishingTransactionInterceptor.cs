@@ -4,13 +4,13 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace Plugboard.Events;
 
-internal sealed class PublishingTransactionInterceptor(EventChannel channel) : IDbTransactionInterceptor
+internal sealed class PublishingTransactionInterceptor(EventRouter router) : IDbTransactionInterceptor
 {
     private void AfterCommit(DbContext context, Guid transaction)
     {
         foreach (EventOutbox outbox in context.GetOutboxes())
         {
-            channel.EnqueueClaimed(outbox.Commit(transaction));
+            router.Enqueue(outbox.Commit(transaction));
         }
     }
 

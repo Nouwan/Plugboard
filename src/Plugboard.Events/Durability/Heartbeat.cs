@@ -11,9 +11,9 @@ internal static class Heartbeat
         events.Subscribe("plugboard.heartbeat", WriteAsync).NotDurable().WithWorkers(1);
     }
 
-    internal static async Task WriteAsync(HeartbeatDue due, Func<IEventStoreContext> createContext, TimeProvider time, CancellationToken ct)
+    internal static async Task WriteAsync(HeartbeatDue due, EventRouter router, Func<IEventStoreContext> createContext, TimeProvider time, CancellationToken ct)
     {
         await using IEventStoreContext context = createContext();
-        await context.BeatAsync(NodeId.Current, time, ct).ConfigureAwait(false);
+        await context.BeatAsync(router.Node, time, ct).ConfigureAwait(false);
     }
 }
