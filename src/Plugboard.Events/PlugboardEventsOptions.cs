@@ -18,7 +18,7 @@ public sealed class PlugboardEventsOptions
     public TimeSpan UnclaimedCheckInterval { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>How often this host checks if any deliveries are stale</summary>
-    public TimeSpan StaleCheckInterval { get; set; } = TimeSpan.FromMinutes(5);
+    public TimeSpan StaleCheckInterval { get; set; } = TimeSpan.FromMinutes(10);
 
     /// <summary>Duration after which a delivery is marked as stale and requeued</summary>
     public TimeSpan StaleDeliveryTimeout { get; set; } = TimeSpan.FromHours(1);

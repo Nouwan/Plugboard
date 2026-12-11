@@ -14,6 +14,18 @@ internal sealed class Handled<TEvent>
         return Task.CompletedTask;
     }
 
+    public Task FailAsync(TEvent handled)
+    {
+        _events.Writer.TryWrite(handled);
+        return Task.FromException(new InvalidOperationException("The handler failed."));
+    }
+
+    public Task NeverFinishAsync(TEvent handled, CancellationToken ct)
+    {
+        _events.Writer.TryWrite(handled);
+        return Task.Delay(System.Threading.Timeout.InfiniteTimeSpan, ct);
+    }
+
     public async Task<TEvent> NextAsync()
     {
         using var timeout = new CancellationTokenSource(Timeout);
