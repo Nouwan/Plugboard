@@ -4,7 +4,7 @@ using Testcontainers.PostgreSql;
 
 namespace Plugboard.Events.Tests;
 
-internal sealed class PostgresDatabase : Database
+internal sealed class PostgresDatabase : IDatabase
 {
     private static readonly Lazy<Task<PostgreSqlContainer>> Server = new(StartServerAsync);
 
@@ -19,15 +19,16 @@ internal sealed class PostgresDatabase : Database
         }
     }
 
-    public override async Task StartAsync()
+    public async Task StartAsync()
     {
         PostgreSqlContainer server = await Server.Value;
-        _connectionString = new NpgsqlConnectionStringBuilder(server.GetConnectionString()) { Database = $"plugboard_{Guid.NewGuid():N}" }.ConnectionString;
+        _connectionString = new NpgsqlConnectionStringBuilder(server.GetConnectionString())
+            { Database = $"plugboard_{Guid.NewGuid():N}" }.ConnectionString;
     }
 
-    public override void Configure(DbContextOptionsBuilder options) => options.UseNpgsql(_connectionString);
+    public void Configure(DbContextOptionsBuilder options) => options.UseNpgsql(_connectionString);
 
-    public override async ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         NpgsqlConnection.ClearPool(connection);

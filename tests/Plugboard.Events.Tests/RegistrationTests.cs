@@ -12,9 +12,9 @@ internal sealed class RegistrationTests
         IServiceCollection services = new ServiceCollection().AddPlugboardEvents<ShopContext>();
 
         // Act
-        Action addAgain = () => services.AddPlugboardEvents<ShopContext>();
+        void AddAgain() => services.AddPlugboardEvents<ShopContext>();
 
         // Assert
-        Assert.That(addAgain, Throws.InvalidOperationException.With.Message.Contains("only be called once per host"));
+        Assert.That(AddAgain, Throws.InvalidOperationException.With.Message.Contains("only be called once per host"));
     }
 }

@@ -9,7 +9,7 @@ internal sealed class Node : IAsyncDisposable
 {
     private readonly ServiceProvider _services;
 
-    private Node(Database database, Action<SubscriptionsBuilder> subscribe)
+    private Node(IDatabase database, Action<SubscriptionsBuilder> subscribe)
     {
         _services = new ServiceCollection()
             .AddLogging()
@@ -39,7 +39,7 @@ internal sealed class Node : IAsyncDisposable
         }
     }
 
-    public static async Task<Node> StartAsync(Database database, Action<SubscriptionsBuilder> subscribe)
+    public static async Task<Node> StartAsync(IDatabase database, Action<SubscriptionsBuilder> subscribe)
     {
         var node = new Node(database, subscribe);
         await node.StartAsync();

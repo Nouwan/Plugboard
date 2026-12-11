@@ -4,7 +4,7 @@ using Testcontainers.MsSql;
 
 namespace Plugboard.Events.Tests;
 
-internal sealed class SqlServerDatabase : Database
+internal sealed class SqlServerDatabase : IDatabase
 {
     private static readonly Lazy<Task<MsSqlContainer>> Server = new(StartServerAsync);
 
@@ -19,15 +19,15 @@ internal sealed class SqlServerDatabase : Database
         }
     }
 
-    public override async Task StartAsync()
+    public async Task StartAsync()
     {
         MsSqlContainer server = await Server.Value;
         _connectionString = new SqlConnectionStringBuilder(server.GetConnectionString()) { InitialCatalog = $"plugboard_{Guid.NewGuid():N}" }.ConnectionString;
     }
 
-    public override void Configure(DbContextOptionsBuilder options) => options.UseSqlServer(_connectionString);
+    public void Configure(DbContextOptionsBuilder options) => options.UseSqlServer(_connectionString);
 
-    public override async ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         await using var connection = new SqlConnection(_connectionString);
         SqlConnection.ClearPool(connection);
