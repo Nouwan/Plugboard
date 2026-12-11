@@ -134,18 +134,20 @@ internal sealed class RecoveryTests<TDatabase> : DatabaseTests<TDatabase>
     }
 
     [Test]
-    public async Task SaveChanges_AfterNodeStopped_ShouldLeaveDeliveryUnclaimed()
+    public async Task StaleCheck_WithDeliveryLockedByUnknownNode_ShouldReleaseIt()
     {
         // Arrange
         var handled = new Handled<OrderPlaced>();
+        await using Node stopped = await StartNodeAsync(events => events.Subscribe(Confirmation, handled.RecordAsync));
+        await stopped.StopAsync();
+        await stopped.PlaceOrderAsync(id: 1);
         await using Node node = await StartNodeAsync(events => events.Subscribe(Confirmation, handled.RecordAsync));
-        await node.StopAsync();
 
         // Act
-        await node.PlaceOrderAsync(id: 1);
+        await node.PublishAsync(new StaleCheckDue());
 
         // Assert
-        IReadOnlyList<EventDelivery> queue = await node.QueueAsync();
+        IReadOnlyList<EventDelivery> queue = await Eventually.ReadAsync(node.QueueAsync, AllReleased);
         Assert.That(queue.Single().LockedBy, Is.Null);
     }
 }

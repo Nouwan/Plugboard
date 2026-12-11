@@ -12,6 +12,7 @@ internal static class StaleCheck
     internal static void Subscribe(SubscriptionsBuilder events)
     {
         events.Subscribe("plugboard.stale-check", CheckAsync).NotDurable().WithWorkers(1);
+        events.Subscribe("plugboard.unknown-node-release", ReleaseFromUnknownNodesAsync).NotDurable().WithWorkers(1);
     }
 
     internal static async Task CheckAsync(StaleCheckDue due, EventRouter router, Func<IEventStoreContext> createContext, EventPublisher publisher,
@@ -30,5 +31,20 @@ internal static class StaleCheck
             .ConfigureAwait(false);
 
         await Claim.PublishFoundAsync(publisher, found, ct).ConfigureAwait(false);
+    }
+
+    internal static async Task ReleaseFromUnknownNodesAsync(StaleCheckDue due, Func<IEventStoreContext> createContext, TimeProvider time, CancellationToken ct)
+    {
+        DateTimeOffset now = time.GetUtcNow();
+        NodeId? nobody = null;
+        await using IEventStoreContext context = createContext();
+        IQueryable<QueueNode> nodes = context.QueueNodes;
+
+        await context.EventQueue
+            .Where(delivery => (delivery.LockedBy != null) && !nodes.Any(node => node.Id == delivery.LockedBy))
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(delivery => delivery.LockedBy, nobody)
+                .SetProperty(delivery => delivery.UpdatedAt, now), ct)
+            .ConfigureAwait(false);
     }
 }
