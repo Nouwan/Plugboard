@@ -18,7 +18,7 @@ public sealed class EventGenerator : IIncrementalGenerator
             .Select(static (items, _) => items.AsEquatableArray());
 
         IncrementalValueProvider<EquatableArray<string>> eventContexts = context.SyntaxProvider
-            .CreateSyntaxProvider(IsClassWithBaseList, ToEventContext)
+            .ForAttributeWithMetadataName(PublishingContextAttributeName, IsClassDeclaration, ToPublishingContext)
             .WhereNotNull()
             .Collect()
             .Select(static (items, _) => items.AsEquatableArray());
@@ -44,10 +44,10 @@ public sealed class EventGenerator : IIncrementalGenerator
 
     private static bool IsMethodDeclaration(SyntaxNode node, CancellationToken _) => node is MethodDeclarationSyntax;
 
-    private static bool IsClassWithBaseList(SyntaxNode node, CancellationToken _) => node is ClassDeclarationSyntax { BaseList: not null };
+    private static bool IsClassDeclaration(SyntaxNode node, CancellationToken _) => node is ClassDeclarationSyntax;
 
-    private static string? ToEventContext(GeneratorSyntaxContext context, CancellationToken cancellationToken) =>
-        context.SemanticModel.GetDeclaredSymbol((ClassDeclarationSyntax)context.Node, cancellationToken) is { } type && IsEventContext(type)
+    private static string? ToPublishingContext(GeneratorAttributeSyntaxContext context, CancellationToken _) =>
+        context.TargetSymbol is INamedTypeSymbol type && IsValidPublishingContext(type, context.SemanticModel.Compilation)
             ? type.FullyQualifiedName
             : null;
 

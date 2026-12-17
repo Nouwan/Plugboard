@@ -8,12 +8,13 @@ internal static class EventContracts
     public const string EventAttributeName = "Plugboard.Events.EventAttribute";
     public const string SubscribeAttributeName = "Plugboard.Events.SubscribeAttribute";
     public const string PublicRegistrationAttributeName = "Plugboard.Events.PublicEventRegistrationAttribute";
-    public const string EventContextInterfaceName = "Plugboard.Events.IPublishingContext";
+    public const string PublishingContextAttributeName = "Plugboard.Events.PublishingContextAttribute";
     public const string BuilderTypeName = "Plugboard.Events.SubscriptionsBuilder";
     public const string SubscribeMethodName = "Subscribe";
     private const string SubscriptionContextName = "Plugboard.Events.SubscriptionContext";
     private const string CancellationTokenName = "System.Threading.CancellationToken";
     private const string TaskName = "System.Threading.Tasks.Task";
+    private const string DbContextName = "Microsoft.EntityFrameworkCore.DbContext";
 
     public static bool IsValidType(INamedTypeSymbol type) =>
         !type.IsGenericType && (type.IsStatic || !type.IsAbstract);
@@ -27,9 +28,26 @@ internal static class EventContracts
     public static bool IsValidEvent(INamedTypeSymbol type) =>
         GetEventName(type) is not null && IsValidType(type);
 
-    public static bool IsEventContext(INamedTypeSymbol type) =>
-        type is { TypeKind: TypeKind.Class, IsAbstract: false, IsGenericType: false }
-        && type.AllInterfaces.Any(static interfaceType => interfaceType.ToDisplayString() == EventContextInterfaceName);
+    private static bool IsDbContext(INamedTypeSymbol type, Compilation compilation)
+    {
+        INamedTypeSymbol? dbContext = compilation.GetTypeByMetadataName(DbContextName);
+        INamedTypeSymbol? baseType = type.BaseType;
+
+        while (baseType is not null)
+        {
+            if (SymbolEqualityComparer.Default.Equals(baseType, dbContext))
+            {
+                return true;
+            }
+
+            baseType = baseType.BaseType;
+        }
+
+        return false;
+    }
+
+    public static bool IsValidPublishingContext(INamedTypeSymbol type, Compilation compilation) =>
+        type is { TypeKind: TypeKind.Class, IsAbstract: false, IsGenericType: false } && IsDbContext(type, compilation);
 
     public static bool IsValidSubscribeMethod(IMethodSymbol method) =>
         method is

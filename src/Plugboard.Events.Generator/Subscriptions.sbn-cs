@@ -10,7 +10,7 @@ namespace {{ root_namespace }};
 {
     extension(IServiceCollection services)
     {
-        /// <summary>Registers every IPublishingContext and subscribes every handler declared in this assembly.</summary>
+        /// <summary>Registers every [PublishingContext] and subscribes every handler declared in this assembly.</summary>
         {{ accessibility }} IServiceCollection Add{{ module }}Events()
         {
             {{- for context in event_contexts }}

@@ -2,7 +2,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Plugboard.Events.Tests;
 
-internal sealed class ShopContext(DbContextOptions<ShopContext> options) : DbContext(options), IEventStoreContext, IPublishingContext
+[PublishingContext]
+internal sealed class ShopContext(DbContextOptions<ShopContext> options) : DbContext(options), IEventStoreContext
 {
     public DbSet<Order> Orders => Set<Order>();
 
