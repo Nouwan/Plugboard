@@ -4,10 +4,11 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Plugboard.Events;
 
-/// <summary>Registration target for generated code only.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public static class SubscriptionServiceCollectionExtensions
 {
+    private sealed record EventModuleMarker(Type Module);
+
     private static void AddSubscriber(IServiceCollection services, SubscriptionBuilder builder)
     {
         if (builder.Durable)
@@ -20,9 +21,15 @@ public static class SubscriptionServiceCollectionExtensions
         }
     }
 
-    /// <summary>Registers the subscriptions made by <paramref name="subscribe"/>.</summary>
-    public static IServiceCollection AddSubscriptions(this IServiceCollection services, Action<SubscriptionsBuilder> subscribe)
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static IServiceCollection AddSubscriptions(this IServiceCollection services, Type module, Action<SubscriptionsBuilder> subscribe)
     {
+        if (services.Any(descriptor => descriptor.ImplementationInstance is EventModuleMarker marker && marker.Module == module))
+        {
+            return services;
+        }
+
+        services.AddSingleton(new EventModuleMarker(module));
         var subscriptions = new SubscriptionsBuilder();
         subscribe(subscriptions);
 

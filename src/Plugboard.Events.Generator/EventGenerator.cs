@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -23,13 +24,13 @@ public sealed class EventGenerator : IIncrementalGenerator
             .Collect()
             .Select(static (items, _) => items.AsEquatableArray());
 
-        IncrementalValueProvider<bool> isPublic = context.CompilationProvider
-            .Select(static (compilation, _) => GetAttribute(compilation.Assembly, PublicRegistrationAttributeName) is not null);
+        IncrementalValueProvider<ModuleModel> module = context.CompilationProvider
+            .Select(static (compilation, _) => ToModuleModel(compilation));
 
         IncrementalValueProvider<RegistrationModel> registration = subscribeMethods
             .Combine(eventContexts)
             .Combine(context.GetRootNamespace())
-            .Combine(isPublic)
+            .Combine(module)
             .Select(static (input, _) => new RegistrationModel(input.Left.Left.Left, input.Left.Left.Right, input.Left.Right, input.Right));
 
         IncrementalValueProvider<EquatableArray<InterceptorInfo>> interceptors = context.SyntaxProvider
@@ -54,6 +55,38 @@ public sealed class EventGenerator : IIncrementalGenerator
     private static bool IsSubscribeInvocation(SyntaxNode node, CancellationToken _) =>
         node is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: SubscribeMethodName } };
 
+    private static ModuleModel ToModuleModel(Compilation compilation) => new(
+        Name: compilation.Assembly.IsModule ? compilation.Assembly.ModuleName : string.Empty,
+        IsPublic: compilation.Assembly.IsModule,
+        ReferencedModules: compilation.SourceModule.ReferencedAssemblySymbols
+            .Select(ToReferencedModule)
+            .OfType<string>()
+            .ToImmutableArray()
+            .AsEquatableArray());
+
+    private static string? ToReferencedModule(IAssemblySymbol assembly)
+    {
+        if (!assembly.IsModule)
+        {
+            return null;
+        }
+
+        string name = assembly.ModuleName;
+
+        return FindType(assembly.GlobalNamespace, $"{name}EventsExtensions") is { } registration
+            ? $"{registration.FullyQualifiedName}.Add{name}Events"
+            : null;
+    }
+
+    private static INamedTypeSymbol? FindType(INamespaceSymbol @namespace, string name) =>
+        @namespace
+            .GetTypeMembers(name)
+            .FirstOrDefault(static type => type.DeclaredAccessibility == Accessibility.Public)
+        ?? @namespace
+            .GetNamespaceMembers()
+            .Select(child => FindType(child, name))
+            .FirstOrDefault(static type => type is not null);
+
     private static string? ToSubscribeMethod(GeneratorAttributeSyntaxContext context, CancellationToken _) =>
         context.TargetSymbol is IMethodSymbol method && IsValidSubscribeMethod(method)
             ? $"{method.ContainingType.FullyQualifiedName}.{method.Name}"
@@ -63,7 +96,7 @@ public sealed class EventGenerator : IIncrementalGenerator
     {
         var invocation = (InvocationExpressionSyntax)context.Node;
 
-        if (GetSubscribeCall(invocation, context.SemanticModel, cancellationToken) is not { Handler: { } handler } call
+        if (GetSubscribeCall(invocation, context.SemanticModel, cancellationToken) is not { Handler: { } handler } 
             || DescribeHandler(handler) is not { } signature
             || context.SemanticModel.GetInterceptableLocation(invocation, cancellationToken) is not { } location)
         {
@@ -80,7 +113,7 @@ public sealed class EventGenerator : IIncrementalGenerator
         string delegateType = "global::System.Func<"
             + string.Join(", ", handler.Parameters.Select(static parameter => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)))
             + ", " + handler.ReturnType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) + ">";
-        string typedCall = $"typed({string.Join(", ", ["e", .. arguments])})";
+        string typedCall = $"typed({string.Join(", ", arguments.Prepend("e"))})";
 
         return new InterceptorInfo(
             Version: location.Version,
@@ -96,15 +129,25 @@ public sealed class EventGenerator : IIncrementalGenerator
         var methods = model.SubscribeMethods.Distinct().OrderBy(static method => method, StringComparer.Ordinal).ToList();
         var contexts = model.EventContexts.Distinct().OrderBy(static eventContext => eventContext, StringComparer.Ordinal).ToList();
 
-        if (methods.Count == 0 && contexts.Count == 0)
+        var referencedModules = model.Module.ReferencedModules.OrderBy(static module => module, StringComparer.Ordinal).ToList();
+        bool hasRegistration = (methods.Count > 0) || (contexts.Count > 0);
+
+        if (!hasRegistration && (referencedModules.Count == 0))
         {
             return;
         }
 
-        string module = model.RootNamespace.Replace(".", "");
-
         context.AddSource("Subscriptions.g.cs", TemplateTools.RenderTemplate(typeof(EventGenerator).Assembly, "Subscriptions",
-            new { model.RootNamespace, Module = module, Accessibility = model.IsPublic ? "public" : "internal", SubscribeMethods = methods, EventContexts = contexts }));
+            new
+            {
+                model.RootNamespace,
+                model.Module.Name,
+                Accessibility = model.Module.IsPublic ? "public" : "internal",
+                HasRegistration = hasRegistration,
+                SubscribeMethods = methods,
+                EventContexts = contexts,
+                ReferencedModules = referencedModules,
+            }));
     }
 
     private static void EmitInterceptors(SourceProductionContext context, EquatableArray<InterceptorInfo> interceptors)
@@ -124,7 +167,9 @@ public sealed class EventGenerator : IIncrementalGenerator
             new { Interceptors = ordered }));
     }
 
-    private sealed record RegistrationModel(EquatableArray<string> SubscribeMethods, EquatableArray<string> EventContexts, string RootNamespace, bool IsPublic);
+    private sealed record RegistrationModel(EquatableArray<string> SubscribeMethods, EquatableArray<string> EventContexts, string RootNamespace, ModuleModel Module);
+
+    private sealed record ModuleModel(string Name, bool IsPublic, EquatableArray<string> ReferencedModules);
 
     private sealed record InterceptorInfo(int Version, string Data, string Method, string DelegateType, string Register, string Call);
 }

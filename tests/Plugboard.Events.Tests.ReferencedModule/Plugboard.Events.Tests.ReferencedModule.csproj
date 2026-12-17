@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!-- Used only by RegistrationTests: a referenced assembly marked with [PlugboardModule], to test registration across assemblies. -->
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <RootNamespace>Plugboard.Events.Tests.ReferencedModule</RootNamespace>
+        <IsPackable>false</IsPackable>
+        <InterceptorsNamespaces>$(InterceptorsNamespaces);Plugboard.Events.Generated</InterceptorsNamespaces>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\Plugboard.Events\Plugboard.Events.csproj" />
+        <ProjectReference Include="..\..\src\Plugboard.Events.Generator\Plugboard.Events.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+        <!-- The compiler only loads generator dependencies that are passed as analyzers themselves. -->
+        <ProjectReference Include="..\..\src\Plugboard.CodeAnalysis\Plugboard.CodeAnalysis.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    </ItemGroup>
+
+</Project>

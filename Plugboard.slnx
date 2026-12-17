@@ -12,6 +12,7 @@
     <Project Path="tests/Plugboard.CodeAnalysis.Tests/Plugboard.CodeAnalysis.Tests.csproj" />
     <Project Path="tests/Plugboard.Endpoints.Tests/Plugboard.Endpoints.Tests.csproj" />
     <Project Path="tests/Plugboard.Events.Tests/Plugboard.Events.Tests.csproj" />
+    <Project Path="tests/Plugboard.Events.Tests.ReferencedModule/Plugboard.Events.Tests.ReferencedModule.csproj" />
   </Folder>
   <Folder Name="/Solution Items/">
     <File Path=".editorconfig" />

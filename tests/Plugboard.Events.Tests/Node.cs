@@ -19,8 +19,8 @@ internal sealed class Node : IAsyncDisposable
             .AddSingleton(clock)
             .AddDbContextFactory<ShopContext>(database.Configure)
             .AddPlugboardEvents<ShopContext>(RunChecksOnlyWhenPublished)
-            .AddPlugboardEventsTestsEvents()
-            .AddSubscriptions(subscribe)
+            .AddEvents()
+            .AddSubscriptions(typeof(Node), subscribe)
             .BuildServiceProvider();
     }
 

@@ -8,18 +8,6 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Plugboard.Events;
 
-internal static class EventsOptionsBuilderExtensions
-{
-    public static TBuilder UsePlugboardEvents<TBuilder>(this TBuilder builder, PublishingContextInterceptor saves,
-        PublishingTransactionInterceptor transactions, bool owner)
-        where TBuilder : DbContextOptionsBuilder
-    {
-        ((IDbContextOptionsBuilderInfrastructure)builder).AddOrUpdateExtension(new EventsOptionsExtension(owner));
-        builder.AddInterceptors(saves, transactions);
-        return builder;
-    }
-}
-
 internal sealed class EventsOptionsExtension(bool owner) : IDbContextOptionsExtension
 {
     public bool Owner { get; } = owner;
@@ -51,7 +39,7 @@ internal sealed class EventsOptionsExtension(bool owner) : IDbContextOptionsExte
         public override int GetServiceProviderHashCode() => Extension.Owner.GetHashCode();
 
         public override bool ShouldUseSameServiceProvider(DbContextOptionsExtensionInfo other) =>
-            other is ExtensionInfo info && info.Extension.Owner == Extension.Owner;
+            other is ExtensionInfo info && (info.Extension.Owner == Extension.Owner);
 
         public override void PopulateDebugInfo(IDictionary<string, string> debugInfo) =>
             debugInfo["PlugboardEvents:Owner"] = Extension.Owner.ToString();

@@ -6,22 +6,36 @@ using Plugboard.Events;
 
 namespace {{ root_namespace }};
 
-{{ accessibility }} static class {{ module }}EventsExtensions
+{{ accessibility }} static class {{ name }}EventsExtensions
 {
     extension(IServiceCollection services)
     {
-        /// <summary>Registers every IPublishingContext and subscribes every handler declared in this assembly.</summary>
-        {{ accessibility }} IServiceCollection Add{{ module }}Events()
+        {{~ if has_registration ~}}
+        /// <summary>Registers every IPublishingContext and subscribes every handler declared in this assembly; a second call does nothing.</summary>
+        {{ accessibility }} IServiceCollection Add{{ name }}Events()
         {
-            {{- for context in event_contexts }}
+            {{~ for context in event_contexts ~}}
             services.AddPublishingContext<{{ context }}>();
-            {{- end }}
-            return services.AddSubscriptions(static events =>
+            {{~ end ~}}
+            return services.AddSubscriptions(typeof({{ name }}EventsExtensions), static events =>
             {
-                {{- for method in subscribe_methods }}
+                {{~ for method in subscribe_methods ~}}
                 {{ method }}(events);
-                {{- end }}
+                {{~ end ~}}
             });
+        }
+
+        {{~ end ~}}
+        /// <summary>Registers the events of this assembly and of every referenced assembly marked with PlugboardModule.</summary>
+        internal IServiceCollection AddEventModules()
+        {
+            {{~ if has_registration ~}}
+            services.Add{{ name }}Events();
+            {{~ end ~}}
+            {{~ for module in referenced_modules ~}}
+            {{ module }}(services);
+            {{~ end ~}}
+            return services;
         }
     }
 }
