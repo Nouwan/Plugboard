@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using NUnit.Framework;
 
@@ -17,4 +18,25 @@ internal sealed class RegistrationTests
         // Assert
         Assert.That(AddAgain, Throws.InvalidOperationException.With.Message.Contains("only be called once per host"));
     }
+
+    [Test]
+    public void AddPublishingContext_WhenContextHasNoEventQueue_ShouldAddEventDeliveryToModel()
+    {
+        // Arrange
+        using ServiceProvider services = new ServiceCollection()
+            .AddLogging()
+            .AddDbContextFactory<InvoiceContext>(static options => options.UseSqlite("Data Source=:memory:"))
+            .AddPlugboardEvents<ShopContext>()
+            .AddPlugboardEventsTestsEvents()
+            .BuildServiceProvider();
+
+        // Act
+        using InvoiceContext context = services.GetRequiredService<IDbContextFactory<InvoiceContext>>().CreateDbContext();
+
+        // Assert
+        Assert.That(context.Model.FindEntityType(typeof(EventDelivery)), Is.Not.Null);
+    }
 }
+
+[PublishingContext]
+internal sealed class InvoiceContext(DbContextOptions<InvoiceContext> options) : DbContext(options);
